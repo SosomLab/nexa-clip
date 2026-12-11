@@ -205,7 +205,9 @@ pub(crate) enum ShellEvent {
     /// 트레이 메뉴 "종료".
     Quit,
     /// 감시가 항목을 잡았다 — 게이트를 지나면 이력에 넣는다.
-    Captured(Box<ClipSnapshot>),
+    /// ★ 내용은 이벤트가 아니라 **상한 있는 대기 줄**([`crate::capq`])에 있다(12-12 — 이벤트 큐는 상한이 없어
+    ///   큰 내용이 연속으로 다시 읽히면 스냅숏이 수십 GB까지 쌓였다).
+    Captured,
     /// ★ 최근 항목 선택(T-18e) — 그 항목의 표현 전부를 클립보드로 되돌린다.
     Recent(usize),
     /// ★ 전역 단축키 눌림 — 값 = 동작 id(1 퀵 팝업 · 2 보조 · 3 평문 붙여넣기 · 09-04).
@@ -548,6 +550,8 @@ struct Shell {
     lan_on: bool,
     /// ★ 마지막 **로컬** 캡처 시각(10-04) — 클립보드 다리의 되쓰기 흡수 창([`BRIDGE_ECHO_WINDOW`]).
     last_local: Option<Instant>,
+    /// ★ 맨 앞과 같은 내용이라 건너뛴 연속 횟수(12-12 · 로그 간격용).
+    repeat_skips: u64,
     /// ★ 우리가 방금 게시한 그림의 크기·시각(10-04) — 다리가 다시 인코드해 올린 같은 그림을 흡수한다.
     own_image: Option<((u32, u32), Instant)>,
     /// ★ 원격 항목 에코 차단(09-04) — 방금 적용한 항목의 페이로드 지문·시각. 감시가 우리
@@ -1785,6 +1789,29 @@ impl Shell {
         if self.gate.blocks(&snap).is_some() {
             return;
         }
+        // ★ 맨 앞 항목과 **완전히 같은 내용**의 로컬 재캡처는 아무 일도 아니다(12-12) — 클립보드 번호만 오른 것
+        //   (가상 머신 클립보드 다리의 되쓰기 · 같은 것 다시 복사). 종전에는 매번 섬네일 디코드 → 저장소 ADD 재기록
+        //   (blob 해시·봉인) → 트레이 재구성 → 전파 워커까지 돌아, 폭주(초당 4~5회)가 오면 메인 루프가 따라가지
+        //   못했다(mac 설치본 19일 = 색인 레코드 32만 건 · 디스크 쓰기 2GB/15시간 · 메모리 수십 GB).
+        //   상대 기기들은 첫 캡처 때 이미 받았으므로 전파도 하지 않는다.
+        if remote.is_none()
+            && self
+                .history
+                .is_front_repeat(&snap.reps, snap.source_app.as_deref())
+        {
+            self.last_local = Some(Instant::now());
+            self.repeat_skips += 1;
+            // 폭주 때 로그도 폭주하지 않게 — 처음과 그 뒤 2의 거듭제곱 번째만.
+            if self.repeat_skips.is_power_of_two() {
+                println!(
+                    "[{}] 캡처: 맨 앞 항목과 같은 내용 — 건너뜀(누적 {}회)",
+                    crate::diag::now_hms(),
+                    self.repeat_skips
+                );
+            }
+            return;
+        }
+        self.repeat_skips = 0;
         let (mut kind, line) = summarize(&snap);
         let mut label = clip_text(&line, MENU_LABEL_CHARS);
         // ★ 그림만 든 HTML(10-04 사용자 실기 — ONLYOFFICE 슬라이드 개체가 목록에 "[image][image][image]"로 보임) —
@@ -3008,7 +3035,18 @@ impl ApplicationHandler<ShellEvent> for Shell {
                     );
                 }
             }
-            ShellEvent::Captured(snap) => self.on_captured(snap, None),
+            ShellEvent::Captured => {
+                // 깨움 하나에 하나씩 — 줄이 비었으면(같은 내용으로 합쳐짐 · 상한으로 버려짐) 할 일이 없다.
+                if let Some(snap) = crate::capq::pop() {
+                    self.on_captured(snap, None);
+                }
+                let (dropped, merged) = crate::capq::take_counts();
+                if dropped > 0 {
+                    println!(
+                        "캡처: 처리가 밀려 오래된 스냅숏 {dropped}개를 건너뜀(같은 내용 합침 {merged}개 · 마지막 복사는 유지)"
+                    );
+                }
+            }
             ShellEvent::SyncItem {
                 from,
                 reps,
@@ -3363,8 +3401,9 @@ pub(crate) fn run() {
     if matches!(watch.capability(), WatchCapability::Supported { .. }) {
         let proxy = el.create_proxy();
         match watch.start(Box::new(move |snap| {
-            if has_content(&snap.reps) {
-                let _ = proxy.send_event(ShellEvent::Captured(Box::new(snap)));
+            // ★ 스냅숏은 상한 있는 줄에(12-12) — 같은 내용의 연속은 합치고, 새 칸이 생겼을 때만 깨운다.
+            if has_content(&snap.reps) && crate::capq::push(snap) {
+                let _ = proxy.send_event(ShellEvent::Captured);
             }
         })) {
             Ok(()) => println!("클립보드 감시: ok — 잡힌 항목이 트레이 메뉴에 쌓입니다"),
@@ -3494,6 +3533,7 @@ pub(crate) fn run() {
         sync_on: None,
         lan_on: false,
         last_local: None,
+        repeat_skips: 0,
         own_image: None,
         sync_skip: None,
         persisted: false,

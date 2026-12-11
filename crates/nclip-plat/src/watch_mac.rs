@@ -42,6 +42,8 @@ const IDLE_MAX_MS: u64 = 1000;
 const IDLE_AFTER_TICKS: u32 = 25;
 /// 유휴 진입 후 틱마다 늘리는 양.
 const IDLE_STEP_MS: u64 = 100;
+/// 내용 없는 스냅숏을 이만큼까지는 활동 주기로 다시 읽는다 — 200ms × 10 = 2초.
+const EMPTY_FAST_RETRIES: u32 = 10;
 
 // ───────────────────────────── objc 런타임 (paste.rs appkit 선례)
 
@@ -170,12 +172,18 @@ unsafe fn ns_data(data: Id) -> Option<Vec<u8>> {
 /// 지금 `changeCount`만 본다 — 클립보드 데이터에는 손대지 않는 가장 싼 호출.
 fn change_count() -> u64 {
     // SAFETY: nil 수신은 objc에서 0으로 돌아온다 — 그대로 0.
+    // ★ 풀을 짝 맞춰 닫는다(12-12) — 감시 스레드에는 바깥 풀이 없어, 여기서 autorelease된 것이
+    //   있으면 스레드가 끝날 때(= 앱 종료)까지 남는다. 초당 1~5회 영원히 도는 호출이다.
     unsafe {
+        let pool = objc_autoreleasePoolPush();
         let pb = send0(cls(b"NSPasteboard\0"), b"generalPasteboard\0");
-        if pb.is_null() {
-            return 0;
-        }
-        send0_int(pb, b"changeCount\0") as u64
+        let cc = if pb.is_null() {
+            0
+        } else {
+            send0_int(pb, b"changeCount\0") as u64
+        };
+        objc_autoreleasePoolPop(pool);
+        cc
     }
 }
 
@@ -377,9 +385,16 @@ unsafe fn read_snapshot_inner() -> Option<ClipSnapshot> {
             }
         }
 
+        // ★ 내용이 없으면 출처 앱도 묻지 않는다(12-12) — 빈 스냅숏은 전달되지 않는데(재시도 몫),
+        //   창 서버에 창 목록을 통째로 묻는 호출이 재시도마다 따라붙었다.
+        let source_app = if reps.is_empty() {
+            None
+        } else {
+            frontmost_app()
+        };
         Some(ClipSnapshot {
             reps,
-            source_app: frontmost_app(),
+            source_app,
             concealed,
             seq,
         })
@@ -420,6 +435,10 @@ fn diag(msg: &str) {
 /// `watch_win::read_settled`와 같은 문법 — **두 번 연속 같게 읽힐 때까지**(30ms × 최대 4회).
 fn read_settled() -> Option<ClipSnapshot> {
     let mut cur = read_snapshot()?;
+    // ★ 빈 스냅숏은 자리 잡기를 기다리지 않는다(12-12) — 어차피 미처리로 두고 다음 틱에 다시 읽는다.
+    if cur.reps.is_empty() {
+        return Some(cur);
+    }
     for _ in 0..4 {
         std::thread::sleep(std::time::Duration::from_millis(30));
         let Some(next) = read_snapshot() else {
@@ -448,6 +467,8 @@ fn poll_loop(sink: &Sink) {
     // 시작 시점의 내용은 "새 복사"가 아니다 — 지금 번호를 기준선으로 삼는다.
     let mut last = change_count();
     let mut idle_ticks: u32 = 0;
+    // 내용 없는 스냅숏·읽기 실패가 이어진 횟수 — 재시도 주기를 정한다([`after_empty`]).
+    let mut empty_streak: u32 = 0;
     loop {
         std::thread::sleep(std::time::Duration::from_millis(interval_ms(idle_ticks)));
         let cc = change_count();
@@ -465,17 +486,36 @@ fn poll_loop(sink: &Sink) {
                 diag(&format!("전달 seq={} 표현 {}개", snap.seq, snap.reps.len()));
                 last = snap.seq.max(last.wrapping_add(1));
                 idle_ticks = 0;
+                empty_streak = 0;
                 sink(snap);
             }
             Some(snap) => {
-                diag(&format!("내용 없는 스냅숏(seq {}) — 재시도", snap.seq));
-                idle_ticks = 0;
+                empty_streak = empty_streak.saturating_add(1);
+                if empty_streak <= EMPTY_FAST_RETRIES {
+                    diag(&format!("내용 없는 스냅숏(seq {}) — 재시도", snap.seq));
+                }
+                idle_ticks = after_empty(idle_ticks, empty_streak);
             }
             None => {
-                diag("파스텔보드 읽기 실패 — 재시도");
-                idle_ticks = 0;
+                empty_streak = empty_streak.saturating_add(1);
+                if empty_streak <= EMPTY_FAST_RETRIES {
+                    diag("파스텔보드 읽기 실패 — 재시도");
+                }
+                idle_ticks = after_empty(idle_ticks, empty_streak);
             }
         }
+    }
+}
+
+/// 내용 없는 스냅숏 뒤의 유휴 틱 — 처음 몇 번은 촘촘히(비우고→채우는 틈 · 결함 ⑫), 그 뒤로는
+/// 유휴 주기로 물러난다(12-12 mac 실측 — **비워진 채 머무는 클립보드**에서 번호를 올리지 않아
+/// 200ms마다 통째 읽기를 영원히 반복했다: 초당 4회 읽기 + 진단 줄). 번호는 여전히 올리지 않으므로
+/// 나중에 채워지면 다음 틱(≤1s)에 읽힌다.
+fn after_empty(idle_ticks: u32, empty_streak: u32) -> u32 {
+    if empty_streak <= EMPTY_FAST_RETRIES {
+        0
+    } else {
+        idle_ticks.max(IDLE_AFTER_TICKS).saturating_add(1)
     }
 }
 
@@ -502,6 +542,20 @@ mod tests {
         assert_eq!(interval_ms(10_000), IDLE_MAX_MS);
         // 오버플로 없이 상한에 머문다.
         assert_eq!(interval_ms(u32::MAX), IDLE_MAX_MS);
+    }
+
+    /// 빈 클립보드 재시도는 2초 동안만 촘촘하고 그 뒤 유휴 주기(1s)로 물러난다(12-12).
+    #[test]
+    fn empty_retries_back_off_to_idle() {
+        assert_eq!(after_empty(7, 1), 0);
+        assert_eq!(after_empty(7, EMPTY_FAST_RETRIES), 0);
+        let mut ticks = 0;
+        for streak in EMPTY_FAST_RETRIES + 1..EMPTY_FAST_RETRIES + 20 {
+            ticks = after_empty(ticks, streak);
+            assert!(interval_ms(ticks) > ACTIVE_MS);
+        }
+        assert_eq!(interval_ms(ticks), IDLE_MAX_MS);
+        assert_eq!(after_empty(u32::MAX, u32::MAX), u32::MAX);
     }
 
     /// 민감 표식 셋은 **존재만으로** 금지다(docs/20 §297 · fail-closed).

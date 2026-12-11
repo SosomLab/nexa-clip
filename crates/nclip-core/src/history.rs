@@ -303,15 +303,16 @@ fn is_subset(sub: &[RawRep], sup: &[RawRep]) -> bool {
 
 fn same_content(a: &[RawRep], b: &[RawRep]) -> bool {
     // 휘발 표현을 뻐고 비교 — 개수도 같은 기준으로 재다.
-    let sorted = |s: &[RawRep]| -> Vec<(String, Vec<u8>)> {
+    // ★ 빌려서 비교한다(12-12) — 종전에는 양쪽 표현 바이트를 통째로 복제해 정렬했다(이미지 재캡처마다 수십 MB ×2).
+    fn sorted(s: &[RawRep]) -> Vec<(&str, &[u8])> {
         let mut v: Vec<_> = s
             .iter()
             .filter(|r| !ignored_format(&r.format))
-            .map(|r| (canon_format(&r.format).to_string(), r.data.clone()))
+            .map(|r| (canon_format(&r.format), r.data.as_slice()))
             .collect();
         v.sort();
         v
-    };
+    }
     sorted(a) == sorted(b)
 }
 
@@ -470,6 +471,31 @@ impl History {
         it.copies += 1;
         self.items.push_front(it);
         true
+    }
+
+    /// ★ 이 캡처가 **맨 앞 항목과 완전히 같은 내용**인가(12-12) — 클립보드 번호만 오른 재캡처를
+    /// 셸이 아무 일 없이 흘려보내기 위한 판정이다. 출처 축(로컬/원격 기기)이 같아야 하고, 지문이 같고,
+    /// 본문이 적재돼 있으면 바이트까지 확인한다. 본문이 내려간 항목(냉 본문 GC 뒤)은 지문 + 총 길이로
+    /// 판정한다 — 내려간 본문을 디스크에서 올려 비교하는 것은 폭주 때 그 자체가 부하다.
+    /// 재적재 에코를 기다리는 중([`History::expect_echo`])이면 그 길이 판정하도록 `false`.
+    #[must_use]
+    pub fn is_front_repeat(&self, reps: &[RawRep], source_app: Option<&str>) -> bool {
+        if self.pending_echo.is_some() {
+            return false;
+        }
+        let Some(front) = self.items.front() else {
+            return false;
+        };
+        if remote_origin(front.source_app.as_deref()) != remote_origin(source_app)
+            || front.fingerprint != fingerprint(reps)
+        {
+            return false;
+        }
+        if front.is_loaded() {
+            same_content(&front.reps, reps)
+        } else {
+            front.bytes == reps_bytes(reps)
+        }
     }
 
     /// 재적재 직후 호출 — 다음 캡처가 이 항목의 부분집합이면 새 항목이 아니라 **이 항목의
@@ -878,6 +904,36 @@ mod tests {
     }
 
     /// 지문 경계 — 표현을 다르게 쪼갠 같은 바이트가 같다고 나오면 안 된다.
+    /// ★ 맨 앞과 같은 내용 판정(12-12) — 같은 내용만 참 · 출처 축이 다르면 거짓 · 에코 대기 중이면 거짓.
+    #[test]
+    fn front_repeat_matches_only_identical_front() {
+        let mut h = History::new(10);
+        let a = snap("x", &[("A", b"hello")]);
+        let b = snap("x", &[("A", b"world")]);
+        assert!(!h.is_front_repeat(&a.reps, Some("x")), "빈 이력");
+        h.push(&a, ClipKind::Text, "a".into(), None);
+        assert!(h.is_front_repeat(&a.reps, Some("x")));
+        assert!(
+            h.is_front_repeat(&a.reps, Some("다른 앱")),
+            "출처 앱 이름은 무관(로컬끼리)"
+        );
+        assert!(!h.is_front_repeat(&b.reps, Some("x")), "다른 내용");
+        assert!(
+            !h.is_front_repeat(&a.reps, Some("⇄ 기기")),
+            "원격 출처는 다른 축"
+        );
+        h.push(&b, ClipKind::Text, "b".into(), None);
+        assert!(
+            !h.is_front_repeat(&a.reps, Some("x")),
+            "맨 앞이 아니면 승격 몫"
+        );
+        h.expect_echo(0);
+        assert!(
+            !h.is_front_repeat(&b.reps, Some("x")),
+            "에코 대기 중이면 종전 길로"
+        );
+    }
+
     #[test]
     fn fingerprint_separates_field_boundaries() {
         let a = snap("x", &[("A", b"ab"), ("B", b"c")]);
