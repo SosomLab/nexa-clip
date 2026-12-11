@@ -4,6 +4,7 @@
 
 | 브랜치 | 생성 | 병합 | 커밋 수 | 요약 |
 |---|---|---|---:|---|
+| `docs/progress-12-11` | 2026-12-11 | 2026-12-11 → main `--no-ff`(개발 세션 · push ✓ · 문서 전용 = CI 감시 생략) | 1 | 저장소 최신화(168커밋 ff) · 진행사항 최신화 — journal 12-11 신설 · STATUS · DEVLOG · 이 표 · CLAUDE.md 현 단계 12-11 구절 · 코드 변경 0 (linux VM) |
 | (main 직접) | 2026-11-18 | — | 1 | 11-18 1차 기록(journal 신설 · DEVLOG · STATUS · TODO T-78·보류·조사 행 · 18 §7 콘솔 창 처방 · BRANCHES) — 코드 변경 0(협업) |
 | `feat/popup-cmd-e2e-11-16` | 2026-11-16 | 2026-11-16 → main `--no-ff` 병합 `ba14a35`(협업 병합 · push ✓ · ci `43746103374`) | 2 | `9ca919a` 팝업 비접촉 자동 시험 — 셸 기동 명령 popup.*·clip.*·shell.* + `scripts/popup-cmd-e2e.sh` 6판정(T-84 확장 · 격리 프로필 · OS 입력·클립보드 0) · `d0440ea` autostart 호출처 정리(개발 산출물 exe = 로그 1줄 뒤 return) · 협업 게이트 test 191/0/3 · check-3os ✓ · popup 6/0 · settings 9/0 |
 | `fix/settings-search-small-11-16` | 2026-11-16 | 2026-11-16 → main `--no-ff` 병합 `0674f79`(협업 병합 · push ✓ · ci `43744492884`) | 1 | `57bb0af` 설정 검색 잔여 소수정 — 언어 변경·재적용 때 검색어 유지(`set_query` 복원 · `query()`) · 토큰 `\`→`/` · 협업 게이트 test 143/0/2 · check-3os ✓ · 비접촉 언어 변경 뒤 query 유지 ✓ |

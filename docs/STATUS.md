@@ -4,6 +4,13 @@
 
 ---
 
+## 2026-12-11 (linux · VM) — 저장소 최신화(168커밋 뒤 → `e2b021f`) · 진행사항 최신화 · 코드 변경 0
+
+**상태**: main `e2b021f` → 이 차수 문서 병합 · nexa-ui `6d7d7f5`(⚠️ 11-18 기록 `71b72b6` 뒤 **39커밋** · textbox 긴 줄 성능 · clip 빌드 미확인) · nexa-license `f33ebef` · CI `44120580908` ✓ · 이 VM 설치본 **0.2.10** 상주 · VM의 옛 미커밋 3파일 = origin 반영분이라 stash 보관.
+**☐ 다음**: nexa-ui 반영 뒤 clip V1 · 스토어 규칙 A 확인(T-78) · 11-18 보류 그대로 → [journal 12-11](journal/2026-12-11.md).
+
+---
+
 ## 2026-11-18 (win · LAPTOP-V3NOGHF6) — 상태 점검 · 콘솔 창 조사(nexa-clip 아님) · 코드 변경 0
 
 **상태**: main `ff9e34e` = origin · clean · nexa-ui `71b72b6` · nexa-license `f33ebef` · CI `43746510365` ✓ · 실행 중 = 설치본 **0.2.10**(PID 13404) · HKCU Run = 설치본 경로(보류 해소) · 다음 릴리스 대기분 5건(11-16) 그대로.
