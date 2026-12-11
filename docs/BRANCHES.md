@@ -4,6 +4,8 @@
 
 | 브랜치 | 생성 | 병합 | 커밋 수 | 요약 |
 |---|---|---|---:|---|
+| (main 직접) | 2026-12-12 | — | 2 | `e2477f7` chore(release) v0.2.11(개발 · **태그 `v0.2.11`**) · 12-12 1차 기록(협업) — journal 12-12 신설(원인·실측표·회귀·사고·정리) · STATUS · DEVLOG · TODO T-94·95·96 갱신 + T-99~101 · 이 표 · CLAUDE.md 현 단계 12-12 구절 |
+| `fix/mac-empty-pasteboard-leak-12-12` | 2026-12-12 | 2026-12-12 → main `--no-ff` 병합 `188742b`(개발 · push `84b4855..e2477f7` · ci `48824726116` ✓ 3 OS) | 4 | `2911f11` 캡처 스냅숏을 상한 있는 줄로(`capq.rs` 8개/64MB · 같은 내용 합침) + 맨 앞과 같은 내용 재캡처 건너뜀 — mac 설치본 0.2.10 228GB 폭주(T-94) · `7a6df9a` 빈 클립보드 재시도 2초 뒤 1s 후퇴 · `be5ada3` data_dir 쓰기 검사 프로세스당 1회 · `95af507` store_dump ADD3·출처 · 개발 test 454/0/2 · check-3os ✓ · 협업 실측 = 조건 A 7MB → 2.8GB → 평탄 · 회귀 ✓ |
 | (main 직접) | 2026-12-11 | — | 1 | 12-11 2차 기록(협업) — journal 2차(원인 조사·소크 실측표) · DEVLOG · STATUS · TODO T-93~98 · 이 표 |
 | `fix/evict-side-tables-12-11` | 2026-12-11 | 2026-12-11 → main `--no-ff` 병합 `b383250`(개발 · 삭제 ✓ · push `78a2b14..b383250` · ci `48803395789` ✅ 3 OS) | 2 | `3d47b17` 상한 축출 때 검색 색인·섬네일·전송 행 정리(`forget_side_tables` · 3-OS 공통 장기 실행 메모리 증가) · `1711b48` imgdec `feed_and_run` + Linux 클립보드 도구 쓰기 실패 kill+wait · 협업 V2 = test 1/0 · nclip-plat 54/0/7 · clippy ✓ · check-3os ✓ · 소크 +325MB/1000 → ≈0 |
 | `docs/progress-12-11` | 2026-12-11 | 2026-12-11 → main `--no-ff`(개발 세션 · push ✓ · 문서 전용 = CI 감시 생략) | 1 | 저장소 최신화(168커밋 ff) · 진행사항 최신화 — journal 12-11 신설 · STATUS · DEVLOG · 이 표 · CLAUDE.md 현 단계 12-11 구절 · 코드 변경 0 (linux VM) |
