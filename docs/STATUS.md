@@ -4,6 +4,15 @@
 
 ---
 
+## 2026-12-12 3차 (mac) — v0.2.11 게시 검수 진행 재조회 · 정리 · 문서만
+
+**상태**: main = origin(+ 이 기록) · 코드 변경 0 · 시험 인스턴스·임시 파일 0 · 이 mac 설치본 = brew 0.2.11 · 미실행.
+**채널**: winget **#503763·#503764 OPEN · `Validation-Completed`**(검사 01~07·09·10 + cla 전부 pass · `Azure-Pipeline-Passed` · `New-Package` · 설치 검증 통과 — 0.1.3 때의 Executable-Error 재발 없음) · choco 설치본·포터블 **0.2.11 = 자동 검증·패키지 시험 통과 · 스캔 대기**(댓글 없음 · 미승인) · brew `6d4a1ba` · pkg.sosomlab.com APT + RPM 0.2.11 = 변동 없음.
+**기타**: T-101 = 원인 확정(`nclip-plat` clipboard 왕복 시험이 실제 클립보드를 덮음) · 사용자 고지함.
+**☐ 다음**: winget 모더레이터 병합 · choco 스캔·승인 · 이 mac 설치본 0.2.11 재가동 + "Windows App" 실기(T-94 잔여) → [journal 12-12 3차](journal/2026-12-12.md).
+
+---
+
 ## 2026-12-12 2차 (mac) — ★ **v0.2.11 배포됨**(release `48827916693` 12/12 ✓ · 자산 15 · 태그 `e2477f7`)
 
 **상태**: main = origin(+ 이 기록) · GitHub Release v0.2.11(12-11 17:05Z) · 1차 실행은 macos-arm64 러너 미배정 → 실패 잡 재실행으로 12/12.
