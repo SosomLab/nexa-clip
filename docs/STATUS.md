@@ -4,6 +4,16 @@
 
 ---
 
+## 2026-12-11 2차 (linux · VM) — ★ 장기 실행 메모리 증가: 3-OS 공통 검색 색인 누수 수정(`b383250` · v0.2.11 후보) · Linux 소크 실측
+
+**상태**: main `b383250`(+ 이 기록) · ci `48803395789` ✅ 3 OS · nexa-ui `6d7d7f5` · V1 453/0 · check-3os ✓ · 설치본 0.2.10 PID 3455 1h15m RSS 12.4MB(증가 없음).
+**원인·수정**: 상한 축출 때 `search_idx`(항목당 ≤256KB)·thumbs·xfer 행 미정리 → `3d47b17` `forget_side_tables` · 조건부 `1711b48` imgdec·Linux 클립보드 자식 회수 · 소크(c′) 기준선 **+325MB/1000복사 → 수정본 ≈0** · (a)(b)(c) 평탄 → [journal 2차](journal/2026-12-11.md).
+**mac(미확정)**: softbuffer #333 Surface drop 레이어 잔존(수정 PR #355 미릴리스) · winit 0.30 핸들러 autoreleasepool 없음 · 판정 = 사용자 실기.
+**v0.2.11 후보**: 11-16 대기분 5건 + `b383250`.
+**☐ 다음**: T-94 mac 실기(사용자) · T-95 softbuffer · T-96 큐 상한 · T-97 Wayland 소크 · T-98 메인 창 소크.
+
+---
+
 ## 2026-12-11 (linux · VM) — 저장소 최신화(168커밋 뒤 → `e2b021f`) · 진행사항 최신화 · 코드 변경 0
 
 **상태**: main `e2b021f` → 이 차수 문서 병합 · nexa-ui `6d7d7f5`(⚠️ 11-18 기록 `71b72b6` 뒤 **39커밋** · textbox 긴 줄 성능 · clip 빌드 미확인) · nexa-license `f33ebef` · CI `44120580908` ✓ · 이 VM 설치본 **0.2.10** 상주 · VM의 옛 미커밋 3파일 = origin 반영분이라 stash 보관.

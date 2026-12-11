@@ -2,6 +2,8 @@
 
 > 시간 역순. 항목당 1~2줄. **상세는 [journal](journal/)**, 여기는 요약 + 링크.
 
+## 2026-12-11 (2차 · linux) — mac 장기 실행 수십 GB 신고 → ★ 3-OS 공통 검색 색인 누수(상한 축출 때 `search_idx`·thumbs·xfer 미정리) 수정 `3d47b17` + imgdec·Linux 클립보드 자식 회수 `1711b48` → 병합 `b383250` · ci `48803395789` ✅ · 소크(Xvfb 격리 · max_items=50) 기준선 +325MB/1000복사 → 수정본 ≈0 · (a)(b)(c) 평탄 · mac 후보 = softbuffer #333(미릴리스 수정) · winit 핸들러 풀 없음(미확정) · T-93 ✅ · T-94~98 · [journal](journal/2026-12-11.md) 2차
+
 ## 2026-12-11 (linux · VM) — 저장소 최신화(`3de050a` → `e2b021f` · 168커밋 · VM 옛 미커밋 3파일 = origin 반영분 → stash) · 상태 점검(CI ✓ · 설치본 0.2.10 · nexa-ui 39커밋 앞섬 = clip 빌드 미확인) · 코드 변경 0 · [journal](journal/2026-12-11.md)
 
 ## 2026-11-18 (win · LAPTOP-V3NOGHF6) — 세션 편성(개발 [b34786] × 협업 [e307c9] · 다른 짝 49d828·53b488 공존) · 상태 점검(세 저장소 origin 일치 · CI ✓ · 설치본 0.2.10 상주 · HKCU Run 설치본 복귀 = 보류 해소) · choco 포터블 0.2.10 **승인(11-15)** · 설치본 0.2.10 검수 중(Scan "Note") · "로그인 때 까만 콘솔 창" 조사 = **nexa-clip 원인 아님**(Run 설치본 직접 · PE GUI · imgdec CREATE_NO_WINDOW · NSIS Run 미등록) · 진범 미확인 · 코드 변경 0 · [journal](journal/2026-11-18.md)

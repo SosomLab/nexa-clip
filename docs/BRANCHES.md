@@ -4,6 +4,8 @@
 
 | 브랜치 | 생성 | 병합 | 커밋 수 | 요약 |
 |---|---|---|---:|---|
+| (main 직접) | 2026-12-11 | — | 1 | 12-11 2차 기록(협업) — journal 2차(원인 조사·소크 실측표) · DEVLOG · STATUS · TODO T-93~98 · 이 표 |
+| `fix/evict-side-tables-12-11` | 2026-12-11 | 2026-12-11 → main `--no-ff` 병합 `b383250`(개발 · 삭제 ✓ · push `78a2b14..b383250` · ci `48803395789` ✅ 3 OS) | 2 | `3d47b17` 상한 축출 때 검색 색인·섬네일·전송 행 정리(`forget_side_tables` · 3-OS 공통 장기 실행 메모리 증가) · `1711b48` imgdec `feed_and_run` + Linux 클립보드 도구 쓰기 실패 kill+wait · 협업 V2 = test 1/0 · nclip-plat 54/0/7 · clippy ✓ · check-3os ✓ · 소크 +325MB/1000 → ≈0 |
 | `docs/progress-12-11` | 2026-12-11 | 2026-12-11 → main `--no-ff`(개발 세션 · push ✓ · 문서 전용 = CI 감시 생략) | 1 | 저장소 최신화(168커밋 ff) · 진행사항 최신화 — journal 12-11 신설 · STATUS · DEVLOG · 이 표 · CLAUDE.md 현 단계 12-11 구절 · 코드 변경 0 (linux VM) |
 | (main 직접) | 2026-11-18 | — | 1 | 11-18 1차 기록(journal 신설 · DEVLOG · STATUS · TODO T-78·보류·조사 행 · 18 §7 콘솔 창 처방 · BRANCHES) — 코드 변경 0(협업) |
 | `feat/popup-cmd-e2e-11-16` | 2026-11-16 | 2026-11-16 → main `--no-ff` 병합 `ba14a35`(협업 병합 · push ✓ · ci `43746103374`) | 2 | `9ca919a` 팝업 비접촉 자동 시험 — 셸 기동 명령 popup.*·clip.*·shell.* + `scripts/popup-cmd-e2e.sh` 6판정(T-84 확장 · 격리 프로필 · OS 입력·클립보드 0) · `d0440ea` autostart 호출처 정리(개발 산출물 exe = 로그 1줄 뒤 return) · 협업 게이트 test 191/0/3 · check-3os ✓ · popup 6/0 · settings 9/0 |
