@@ -81,7 +81,15 @@ pub(crate) fn data_dir() -> PathBuf {
 }
 
 /// 프로필 없는 기본 데이터 폴더(포터블 = exe 옆 `data` · 아니면 사용자 설정 폴더).
+/// ★ 한 번 정하면 프로세스 동안 그대로다(12-12) — 종전에는 부를 때마다 쓰기 가능 검사(`.probe` 파일 생성 →
+/// 삭제)를 다시 했고, 메인 루프 박동이 `data_dir()`을 부르므로 유휴에도 파일 생성·삭제가 끝없이 돌았다
+/// (mac 설치본 `disk writes` 진단 — 15시간에 2.1GB · 스택 = open/unlink).
 fn base_data_dir() -> PathBuf {
+    static BASE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    BASE.get_or_init(resolve_base_data_dir).clone()
+}
+
+fn resolve_base_data_dir() -> PathBuf {
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
             if !nexa_conf::is_replaced_on_upgrade(dir) {
