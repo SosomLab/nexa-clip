@@ -677,6 +677,18 @@ fn run_stack(paste: &mut PlatformPaste, jobs: &[(u64, Vec<RawRep>)], as_: PasteA
     );
 }
 
+/// ★ 이력에서 빠진 항목의 **곁 자료**를 지운다(12-11) — 검색 색인 · 섬네일 캐시 · 전송 행. 이력에서 항목이 빠지는
+///   모든 길(삭제 · 모두 삭제 · 상한 축출)이 여기를 지난다 — 한 길이라도 빠지면 그 자료는 프로세스가 끝날 때까지 남는다.
+fn forget_side_tables(
+    id: u64,
+    search_idx: &crate::search_index::SearchIndex,
+    thumbs: &crate::thumbs::Thumbs,
+) {
+    let _ = crate::xfer::with(|x| x.forget_item(id));
+    thumbs.borrow_mut().remove(id);
+    search_idx.borrow_mut().remove(&id);
+}
+
 /// ★ 축출 로그(T-61 · 10-04) — 이력이 줄면 **몇 건을 왜 지웠는지** 한 줄(조용히 지우지 않는다 · DR-31).
 fn log_evictions(c: nclip_core::history::EvictCounts, left: usize) {
     if c.total() == 0 {
@@ -971,9 +983,7 @@ impl Shell {
         if !self.history.remove(id) {
             return false;
         }
-        let _ = crate::xfer::with(|x| x.forget_item(id));
-        self.thumbs.borrow_mut().remove(id);
-        self.search_idx.borrow_mut().remove(&id);
+        forget_side_tables(id, &self.search_idx, &self.thumbs);
         self.store.remove(id);
         self.refresh_tray();
         true
@@ -984,8 +994,7 @@ impl Shell {
         let gone = self.history.remove_unpinned();
         for id in &gone {
             self.store.remove(*id);
-            self.search_idx.borrow_mut().remove(id);
-            self.thumbs.borrow_mut().remove(*id);
+            forget_side_tables(*id, &self.search_idx, &self.thumbs);
         }
         println!("기록 모두 삭제: {}개 (고정 항목 유지)", gone.len());
         self.main.on_history_changed(&self.history);
@@ -1922,8 +1931,12 @@ impl Shell {
                 }
             }
         }
+        // ★ 상한 축출분의 곁 자료도 같이 지운다(12-11 · 장기 실행 메모리 증가) — 종전에는 저장소에서만 지워
+        //   검색 색인(항목당 최대 256KB)·전송 행이 "지금 이력"이 아니라 "기동 뒤 캡처 전체"만큼 쌓였다
+        //   (`delete_item`·`clear_history_all`은 지웠고 이 길만 빠져 있었다).
         for id in self.history.drain_evicted() {
             self.store.remove(id);
+            forget_side_tables(id, &self.search_idx, &self.thumbs);
         }
         log_evictions(self.history.take_evict_counts(), self.history.len());
         self.refresh_tray();
@@ -3539,6 +3552,28 @@ mod tests {
             log_item_as(nclip_core::ClipKind::Text, secret, true),
             format!("\"{secret}\"")
         );
+    }
+
+    /// ★ 이력에서 빠진 항목은 검색 색인·섬네일 캐시에서도 빠진다(12-11 — 상한 축출 길이 색인을 안 지워
+    ///   장기 실행에서 색인이 캡처 누계만큼 자랐다).
+    #[test]
+    fn forget_side_tables_drops_index_and_thumb() {
+        let idx = crate::search_index::new_index();
+        let thumbs: crate::thumbs::Thumbs =
+            std::rc::Rc::new(std::cell::RefCell::new(crate::thumbs::ThumbCache::new(4)));
+        for id in [1u64, 2] {
+            idx.borrow_mut().insert(id, Rc::from("본문"));
+            thumbs.borrow_mut().insert(
+                id,
+                nexa_ctl::theme::IconImage::from_rgba(1, 1, vec![0; 4]),
+                false,
+            );
+        }
+        forget_side_tables(1, &idx, &thumbs);
+        assert!(!idx.borrow().contains_key(&1), "색인에서 빠진다");
+        assert!(idx.borrow().contains_key(&2), "남은 항목은 그대로");
+        assert!(thumbs.borrow_mut().get(1).is_none(), "섬네일도 빠진다");
+        assert!(thumbs.borrow_mut().get(2).is_some());
     }
 
     fn rep(format: &str, data: &[u8]) -> RawRep {
