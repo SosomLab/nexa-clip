@@ -4,6 +4,15 @@
 
 ---
 
+## 2026-12-12 2차 (mac) — ★ **v0.2.11 배포됨**(release `48827916693` 12/12 ✓ · 자산 15 · 태그 `e2477f7`)
+
+**상태**: main = origin(+ 이 기록) · GitHub Release v0.2.11(12-11 17:05Z) · 1차 실행은 macos-arm64 러너 미배정 → 실패 잡 재실행으로 12/12.
+**채널**: brew `6d4a1ba` cask 0.2.11 ✓ · pkg.sosomlab.com APT + RPM 0.2.11 ✓(linux-repo `48832424903`) · choco 설치본·포터블 **0.2.11 Submitted**(Pending · 댓글 없음) · winget 새 PR **#503763·#503764 OPEN**(Manifest Validation ✓ · 05~10 진행 중 · 1.28.0 첫 제출 · header 최근 병합분과 동일).
+**내용**: 11-16 대기분 5 + `b383250`(T-93) + `188742b`(T-94 mac 228GB 폭주 수정).
+**☐ 다음**: winget PR 라벨·병합 · choco 0.2.11 승인 · 이 mac 설치본(brew 0.2.11로 교체됨 · 미실행) 재가동 + "Windows App" 실기 → [journal 12-12 2차](journal/2026-12-12.md).
+
+---
+
 ## 2026-12-12 (mac · MacBookPro16) — ★ mac 설치본 0.2.10 메모리 폭주(228GB) 원인 확정·수정(`188742b`) · ★ **v0.2.11 태그**(`e2477f7` · release 진행 중)
 
 **상태**: main `e2477f7`(chore(release) v0.2.11 · push ✓ · ci `48824726116` ✓ 3-OS) + 이 기록 · 태그 `v0.2.11` push → **release 워크플로 진행 중** · 개발 보고 `cargo test --workspace` 454/0/2 · check-3os ✓ · 시험 인스턴스·임시 파일 정리 완료 · 설치본은 꺼진 상태.

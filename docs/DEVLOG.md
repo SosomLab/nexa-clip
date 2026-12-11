@@ -2,6 +2,8 @@
 
 > 시간 역순. 항목당 1~2줄. **상세는 [journal](journal/)**, 여기는 요약 + 링크.
 
+## 2026-12-12 (2차 · mac) — ★ **v0.2.11 배포**(태그 `e2477f7` · release `48827916693` 1차 macos-arm64 러너 미배정 → 재실행 12/12 ✓ · 자산 15) · brew `6d4a1ba` ✓ · pkg.sosomlab.com APT+RPM 0.2.11 ✓ · choco 설치본·포터블 0.2.11 Submitted(Pending) · winget 새 PR #503763·#503764 OPEN(Manifest Validation ✓ · 1.28.0 첫 제출) · 내용 = 11-16 대기분 5 + T-93 + T-94 · [journal](journal/2026-12-12.md) 2차
+
 ## 2026-12-12 (mac) — ★ mac 설치본 0.2.10 메모리 228GB 폭주 원인 확정 = "Windows App"(원격 데스크톱) 클립보드가 같은 그림(TIFF 32.9MB)을 계속 재게시 → 감시 전달 > 메인 처리 → winit 이벤트 큐 적체(12-11 00:52~01:54 · ≈64MB/초 · T-93과 별개) → 수정 `2911f11`(캡처 대기 줄 8개/64MB 상한 `capq.rs` + 맨 앞과 같은 내용 재캡처 건너뜀) · `7a6df9a`(빈 클립보드 재시도 후퇴) · `be5ada3`(data_dir 검사 캐시) · `95af507` → 병합 `188742b` → ★ **v0.2.11 태그**(`e2477f7` · ci `48824726116` ✓ · release 진행 중) · 게시 사전 조사 = choco 설치본 0.2.10 승인(T-78 해소) · winget 0.1.6 PR 2건 Stale 닫힘 · 협업 실측 = 조건 A 수정 전 7MB → 2.8GB/119초 → 수정 후 평탄 · 회귀 ✓ · SIGTERM 0.7초 · 사고 = 수정 전 부하 시험 중 트레이 정지 → 사용자 강제 종료 · T-94 ✅ 코드 · T-99~101 · [journal](journal/2026-12-12.md)
 
 ## 2026-12-11 (2차 · linux) — mac 장기 실행 수십 GB 신고 → ★ 3-OS 공통 검색 색인 누수(상한 축출 때 `search_idx`·thumbs·xfer 미정리) 수정 `3d47b17` + imgdec·Linux 클립보드 자식 회수 `1711b48` → 병합 `b383250` · ci `48803395789` ✅ · 소크(Xvfb 격리 · max_items=50) 기준선 +325MB/1000복사 → 수정본 ≈0 · (a)(b)(c) 평탄 · mac 후보 = softbuffer #333(미릴리스 수정) · winit 핸들러 풀 없음(미확정) · T-93 ✅ · T-94~98 · [journal](journal/2026-12-11.md) 2차
