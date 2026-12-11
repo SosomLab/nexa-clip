@@ -4,7 +4,7 @@
 
 use std::path::Path;
 
-use crate::{codec, keys, sealed, DOMAIN_IDX, EV_ADD, EV_ADD2, EV_REMOVE, EV_TOUCH};
+use crate::{codec, keys, sealed, DOMAIN_IDX, EV_ADD, EV_ADD2, EV_ADD3, EV_REMOVE, EV_TOUCH};
 
 /// 세그먼트를 순서대로 해독해 이벤트 목록·blob 참조를 찍는다.
 ///
@@ -41,8 +41,10 @@ pub fn dump(dir: &Path) -> std::io::Result<()> {
             };
             let mut r = codec::R(&plain);
             match r.u8() {
-                Some(t) if t == EV_ADD || t == EV_ADD2 => {
-                    let created = if t == EV_ADD2 {
+                // ★ EV_ADD3(섬네일 = PNG blob 참조 · 09-04)도 읽는다(12-12 — 종전엔 `?Some(5)`로만 찍혀
+                //   현행 저장소의 ADD가 전부 안 보였다).
+                Some(t) if t == EV_ADD || t == EV_ADD2 || t == EV_ADD3 => {
+                    let created = if t == EV_ADD2 || t == EV_ADD3 {
                         r.u64().unwrap_or(0)
                     } else {
                         0
@@ -52,7 +54,8 @@ pub fn dump(dir: &Path) -> std::io::Result<()> {
                     let _kind = r.u8();
                     let copies = r.u32().unwrap_or(0);
                     let pinned = r.u8().unwrap_or(0);
-                    let _src = r.opt_str();
+                    // 출처(앱 이름 · `⇄ 기기`) — 로컬 캡처와 수신 항목을 가른다(내용이 아니다).
+                    let src = r.opt_str().flatten().unwrap_or_default();
                     let label = r.str().unwrap_or_default();
                     let thumb = match r.u8() {
                         Some(1) => {
@@ -60,6 +63,15 @@ pub fn dump(dir: &Path) -> std::io::Result<()> {
                             let h = r.u32().unwrap_or(0);
                             let _ = r.bytes();
                             format!("{w}x{h}")
+                        }
+                        // PNG blob 참조 — id 32B · 길이 u64 · 폭 · 높이.
+                        Some(2) => {
+                            let (_, rest) = r.0.split_at_checked(32).unwrap_or((&[], r.0));
+                            r.0 = rest;
+                            let _len = r.u64();
+                            let w = r.u32().unwrap_or(0);
+                            let h = r.u32().unwrap_or(0);
+                            format!("png:{w}x{h}")
                         }
                         _ => "-".into(),
                     };
@@ -89,7 +101,7 @@ pub fn dump(dir: &Path) -> std::io::Result<()> {
                         }
                     }
                     println!(
-                        "  #{n} ADD    id={id} copies={copies} pin={pinned} thumb={thumb} \"{}\" [{}]",
+                        "  #{n} ADD    id={id} copies={copies} pin={pinned} thumb={thumb} src=\"{src}\" \"{}\" [{}]",
                         label.chars().take(16).collect::<String>(),
                         parts.join(" · ")
                     );
