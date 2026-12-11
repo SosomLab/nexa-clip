@@ -66,6 +66,34 @@ fn run_with_timeout(
     child.wait().ok()?.success().then_some(out)
 }
 
+/// 자식 stdin에 입력을 **따로 쓰면서** 시간 상한 안에서 출력을 읽는다(12-11).
+///
+/// 종전에는 호출 스레드가 입력을 다 쓴 뒤에야 읽기·시한이 시작됐다 — ① 쓰기가 실패하면 `?`로 빠져 자식을 거두지
+/// 않았고(좀비) ② 자식이 stdin을 읽지 않고 멈추면 시한 없이 영영 기다렸다(스레드 + 입력 바이트 상주). 이제 쓰기는
+/// 곁 스레드가 하고, 시한이 지나면 [`run_with_timeout`]이 자식을 죽여 쓰기도 깨진 파이프로 끝난다. 어느 길이든
+/// 자식은 거둔다. 쓰기가 끝나면 stdin이 닫혀 자식이 EOF를 본다.
+fn feed_and_run(
+    mut child: std::process::Child,
+    parts: &[&[u8]],
+    timeout: std::time::Duration,
+) -> Option<Vec<u8>> {
+    let Some(mut stdin) = child.stdin.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return None;
+    };
+    std::thread::scope(|s| {
+        s.spawn(move || {
+            for p in parts {
+                if stdin.write_all(p).is_err() {
+                    break; // 자식이 먼저 끝났다 — 출력 쪽이 실패로 판정한다.
+                }
+            }
+        });
+        run_with_timeout(child, timeout)
+    })
+}
+
 /// `NIMG` 응답 해석 — ★ **본체 측 재검증**(자식이 오염됐어도 여기서 상한이 선다).
 fn parse_nimg(out: &[u8], max_side: u32) -> Option<(u32, u32, Vec<u8>)> {
     if out.len() < 12 || &out[..4] != b"NIMG" {
@@ -84,36 +112,32 @@ fn parse_nimg(out: &[u8], max_side: u32) -> Option<(u32, u32, Vec<u8>)> {
 #[must_use]
 pub fn decode_isolated(bytes: &[u8], max_side: u32) -> Option<(u32, u32, Vec<u8>)> {
     let path = worker_path()?;
-    let mut child = worker_command(&path)
+    let child = worker_command(&path)
         .args(["--max-side", &max_side.to_string()])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
         .ok()?;
-    // 입력을 쓰고 stdin을 닫아야 자식이 EOF를 본다.
-    child.stdin.take()?.write_all(bytes).ok()?;
-    parse_nimg(&run_with_timeout(child, DECODE_TIMEOUT)?, max_side)
+    parse_nimg(&feed_and_run(child, &[bytes], DECODE_TIMEOUT)?, max_side)
 }
 
 /// 원시 RGBA → **원본 크기 PNG** — 인코딩도 워커 몫(본체는 인코더도 링크하지 않는다).
 #[must_use]
 pub fn encode_raw_isolated(w: u32, h: u32, rgba: &[u8]) -> Option<Vec<u8>> {
     let path = worker_path()?;
-    let mut child = worker_command(&path)
+    let child = worker_command(&path)
         .args(["--encode-raw"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
         .ok()?;
-    {
-        let mut si = child.stdin.take()?;
-        si.write_all(&w.to_le_bytes()).ok()?;
-        si.write_all(&h.to_le_bytes()).ok()?;
-        si.write_all(rgba).ok()?;
-    }
-    let out = run_with_timeout(child, ENCODE_TIMEOUT)?;
+    let out = feed_and_run(
+        child,
+        &[&w.to_le_bytes(), &h.to_le_bytes(), rgba],
+        ENCODE_TIMEOUT,
+    )?;
     out.starts_with(&[0x89, b'P', b'N', b'G']).then_some(out)
 }
 

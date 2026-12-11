@@ -455,9 +455,13 @@ mod imp {
             .spawn()
             .map_err(|e| format!("{cmd} 실행 실패: {e}"))?;
         if let Some(mut stdin) = child.stdin.take() {
-            stdin
-                .write_all(&rep.data)
-                .map_err(|e| format!("{cmd} 입력 실패: {e}"))?;
+            if let Err(e) = stdin.write_all(&rep.data) {
+                // ★ 거두고 나간다(12-11) — 종전에는 여기서 바로 빠져 자식이 좀비로 남았다.
+                drop(stdin);
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("{cmd} 입력 실패: {e}"));
+            }
         }
         let st = child.wait().map_err(|e| format!("{cmd} 대기 실패: {e}"))?;
         if !st.success() {
