@@ -209,16 +209,16 @@ mod tests {
                         let n = live.fetch_add(1, Ordering::SeqCst) + 1;
                         peak.fetch_max(n, Ordering::SeqCst);
                         std::thread::yield_now();
-                        seen.lock().unwrap().push(j);
+                        seen.lock().expect("seen 잠금").push(j);
                         live.fetch_sub(1, Ordering::SeqCst);
                     }
                 }));
             }
         }
         for w in workers {
-            w.join().unwrap();
+            w.join().expect("워커 합류");
         }
-        let seen = seen.lock().unwrap();
+        let seen = seen.lock().expect("seen 잠금");
         assert_eq!(peak.load(Ordering::SeqCst), 1);
         assert_eq!(seen.last(), Some(&200), "마지막 작업은 반드시 처리된다");
         assert!(
