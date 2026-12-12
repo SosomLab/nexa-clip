@@ -141,7 +141,7 @@ TOTAL=$((BURST+2))
   && ok "③ 큰 항목 $((BIG/1000000))MB 수신(text ${BIG}자 · 예산 초과 0)" \
   || bad "③ 큰 항목: 'text ${BIG}자' 수신 $(cnt b.log "항목 수신 — text ${BIG}자")건 · 예산 초과 $(cnt b.log '수신 예산 초과') · A 보냄 줄: $(grep -- '동기화: → e2e-b' "$D/a.log" | tail -1)"
 # ③′ 참고 — 큰 항목이 A의 push에서 B의 수신까지 걸린 시간(로그 시각 · NEXA_CLIP_DIAG 시각 접두)
-TS_TX=$(grep -m1 -B0 -A40 "기동 명령: clip.pushn:" "$D/a.log" | grep -m1 -o '^\[[0-9:]*\] 이력' | grep -o '[0-9:]\{8\}')
+TS_TX=$(grep -m1 -B0 -A40 "기동 명령: clip.pushn:" "$D/a.log" | grep -m1 -o '^\[[0-9:.]*\] 이력' | grep -o '[0-9:]\{8\}')
 TS_RX=$(grep -m1 "항목 수신 — text ${BIG}자" "$D/b.log" | grep -o '^\[[0-9:]*' | grep -o '[0-9:]\{8\}')
 echo "  · 큰 항목 시각: A 등재 ${TS_TX:-?} → B 수신 ${TS_RX:-?} · A 송신 줄: $(grep -- "동기화: → e2e-b" "$D/a.log" | tail -1 | sed 's/^.*동기화: //')"
 # ⓓ 되돌려 보내기 없음 — B는 받은 것을 A로 전파하지 않는다(B 송신 0 · A 수신 0)
