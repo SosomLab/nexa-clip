@@ -2,6 +2,8 @@
 
 > 시간 역순. 항목당 1~2줄. **상세는 [journal](journal/)**, 여기는 요약 + 링크.
 
+## 2026-12-13 (5차 · windows · LAPTOP-V3NOGHF6) — 동기화 비접촉 실측 ✅ — 시험 격리 스위치 `NEXA_CLIP_TEST_ISOLATE` + `clip.pushn` + `scripts/sync-cmd-e2e.sh`(`6822a28` · 개발) · 협업 흐름 8단계 전부 ✓(462/0/3 · check-3os · sync-cmd-e2e 10/0 ×2 · popup 8/0 · settings 9/0) · T-96 1/3 피어별 최신 한 칸 LAN 동작 확인(30건 → 3 보냄·27 건너뜀·최신 도착) · T-100 덮어쓰기 미관찰 · 릴레이 미실측 · main 병합 `feb8fcf` · [journal](journal/2026-12-13.md) 5차
+
 ## 2026-12-13 (3차 · windows) — T-100 전파 워커 동시 1개(`05afff8` · `outq.rs`) · T-96 피어별 최신 한 칸(`0512387`) + 릴레이 액터 송신 역압·채널별 수신 상한(`de5a031`) · T-101 1차(`b5a057b`) · 브랜치 `fix/sync-bounds-12-13` · Windows 462/0/3 · 2.54 MB · E2E ✓ · [22 I-14](22-upstream-beep-liaison.md) · [journal](journal/2026-12-13.md)
 
 ## 2026-12-13 (1~2차 · windows) — 세션 재편 · 6 저장소 최신화(clip 126 ff) · 외부 상태(choco 포터블 0.2.12 Pending · winget 0.2.11 대기) · Windows 시험 전 단계 ✓(451/0/3 · 2.53 MB) · 작업판 신설 · [journal](journal/2026-12-13.md)
