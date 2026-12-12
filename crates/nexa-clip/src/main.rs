@@ -37,6 +37,7 @@ mod kind_icon;
 mod lan;
 mod main_win;
 mod mode_drop;
+mod outq;
 mod popup_win;
 mod render_img;
 mod rich_table;

@@ -46,9 +46,9 @@ use sha2::{Digest as _, Sha256};
 use std::collections::HashMap;
 use std::io::{Read as _, Write as _};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, UdpSocket};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender, SyncSender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 /// 릴레이 서버 기본 포트(TCP 제어 + 같은 번호의 UDP 관측) — 발견 47100·세션 47200 다음.
@@ -378,6 +378,98 @@ enum ChEvent {
     Closed,
 }
 
+/// ★ 액터 송신 대기 상한(T-96 · 12-13 · clip 쪽 보강) — [`RelayLink::send`]가 액터 명령 채널에
+/// 쌓아 둘 수 있는 종단 암호문 바이트. 넘으면 **보내는 쪽이 기다린다**(역압). 이 층의 프레임은 종단
+/// Noise 암호문이라 하나라도 버리면 세션이 깨진다 — 덮어쓰기가 아니라 막는다. 종전에는 상한이 없어
+/// 32MB 항목 한 건이 통째로(≈550프레임) 사본으로 줄을 섰다. 실제 상한 = 이 값과
+/// `Welcome.limits.queue_bytes` 중 작은 쪽.
+const SEND_QUEUE_CAP: usize = 2 * 1024 * 1024;
+/// 역압 대기 한계 — 넘으면 링크를 닫는다([`crate::udplink`]의 `SEND_DEADLINE` · TCP 쓰기 타임아웃과 같은 30초).
+const SEND_WAIT_MAX: Duration = Duration::from_secs(30);
+/// 액터가 명령 드레인 한 바퀴에 내보내는 `Send` 바이트 — 넘으면 수신 폴로 넘어갔다 돌아온다
+/// (큰 송신 중에도 수신·핑이 굶지 않게).
+const DRAIN_BUDGET: usize = 256 * 1024;
+/// ★ 채널별 수신 대기 상한(T-96) — 링크 소유자(세션 스레드)가 꺼내 가지 않은 조각 바이트. 넘으면 그
+/// **채널을 닫는다**(조각을 버리면 조립·복호가 깨지고, 여기서 기다리면 액터 하나를 나눠 쓰는 다른
+/// 채널이 모두 멎는다). 항목 상한(32MB) 두 건이 밀려도 닿지 않는 값.
+const RX_QUEUE_CAP: usize = 64 * 1024 * 1024;
+
+/// 액터 송신 대기 게이지 — 한 릴레이 연결의 모든 [`RelayLink`]가 나눠 쓴다(액터·TCP가 하나다).
+#[derive(Debug)]
+struct SendGauge {
+    /// (줄 선 바이트 · 액터 종료 여부)
+    state: Mutex<(usize, bool)>,
+    cv: Condvar,
+    cap: usize,
+}
+
+impl SendGauge {
+    fn new(cap: usize) -> Self {
+        Self {
+            state: Mutex::new((0, false)),
+            cv: Condvar::new(),
+            cap,
+        }
+    }
+
+    /// `n`바이트 자리를 잡는다 — 자리가 날 때까지 `wait`만큼 기다린다. 줄이 비어 있으면 상한보다 큰
+    /// 프레임도 받는다(하나는 지나가야 한다). `false` = 액터 종료 또는 시간 초과.
+    fn reserve(&self, n: usize, wait: Duration) -> bool {
+        let end = std::time::Instant::now() + wait;
+        let mut g = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        loop {
+            if g.1 {
+                return false;
+            }
+            if g.0 == 0 || g.0.saturating_add(n) <= self.cap {
+                g.0 += n;
+                return true;
+            }
+            let left = end.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                return false;
+            }
+            g = self
+                .cv
+                .wait_timeout(g, left)
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .0;
+        }
+    }
+
+    /// 액터가 `n`바이트를 소켓에 넘겼다(또는 넘기지 못하고 버렸다) — 기다리는 송신자를 깨운다.
+    fn release(&self, n: usize) {
+        let mut g = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        g.0 = g.0.saturating_sub(n);
+        drop(g);
+        self.cv.notify_all();
+    }
+
+    /// 액터 종료 — 기다리는 송신자를 모두 실패로 깨운다.
+    fn close(&self) {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .1 = true;
+        self.cv.notify_all();
+    }
+}
+
+/// 액터가 어떤 길로 끝나든(정상 · 패닉) 게이지를 닫는다 — 송신자가 30초를 헛되이 기다리지 않게.
+struct GaugeCloser(Arc<SendGauge>);
+
+impl Drop for GaugeCloser {
+    fn drop(&mut self) {
+        self.0.close();
+    }
+}
+
 /// roster 델타(X-2e — [`RelayClient::poll_roster`]) — 같은 서버 **공개** 사용자의
 /// 등장/이탈. 서버는 존재(공개키)만 나른다.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -649,6 +741,11 @@ impl RelayClient {
                     ActorCfg {
                         max_frame,
                         ping_every,
+                        gauge: Arc::new(SendGauge::new(
+                            usize::try_from(limits.queue_bytes)
+                                .unwrap_or(SEND_QUEUE_CAP)
+                                .min(SEND_QUEUE_CAP),
+                        )),
                     },
                     &cmd_rx,
                     &actor_cmd,
@@ -779,10 +876,12 @@ impl Drop for RelayClient {
 }
 
 /// 액터 매개변수(Welcome.limits에서).
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 struct ActorCfg {
     max_frame: usize,
     ping_every: Duration,
+    /// 송신 대기 게이지(T-96) — 이 연결의 링크들과 나눠 쓴다.
+    gauge: Arc<SendGauge>,
 }
 
 fn ch_msg(kind: Kind, ch: u32) -> Vec<u8> {
@@ -803,7 +902,9 @@ fn actor(
     goaway_retry_s: &AtomicU32,
 ) {
     session.set_recv_timeout(Some(Duration::from_millis(15)));
-    let mut chans: HashMap<u32, Sender<ChEvent>> = HashMap::new();
+    let _closer = GaugeCloser(Arc::clone(&cfg.gauge));
+    // 채널 → (수신 이벤트 송신단 · 아직 안 꺼내 간 조각 바이트).
+    let mut chans: HashMap<u32, (Sender<ChEvent>, Arc<AtomicUsize>)> = HashMap::new();
     let mut pending: Vec<(u32, OpenResp)> = Vec::new();
     let mut next_token = 1u32;
     let mut nonce = 0u64;
@@ -811,8 +912,9 @@ fn actor(
     // 조각 상한 — 봉투 머리·TLV 여유를 뺀 서버 프레임 상한 안쪽.
     let chunk = RELAY_CHUNK.min(cfg.max_frame.saturating_sub(64).max(1024));
     loop {
-        // 1) 명령 드레인.
+        // 1) 명령 드레인 — `Send`는 한 바퀴에 `DRAIN_BUDGET`까지만(T-96 · 수신·핑과 교대).
         let mut dead = false;
+        let mut drained = 0usize;
         while let Ok(cmd) = cmd_rx.try_recv() {
             match cmd {
                 Cmd::Open { dst, resp } => {
@@ -846,6 +948,11 @@ fn actor(
                             break;
                         }
                         rest = tail;
+                    }
+                    cfg.gauge.release(frame.len());
+                    drained += frame.len();
+                    if dead || drained >= DRAIN_BUDGET {
+                        break;
                     }
                 }
                 Cmd::CloseCh { ch } => {
@@ -922,15 +1029,23 @@ fn actor(
             Kind::DataS => {
                 let Ok(c) = Channel::decode(&env) else { break };
                 let Some(ch) = c.ch else { continue };
-                if let Some(tx) = chans.get(&ch) {
-                    if tx
-                        .send(ChEvent::Data {
-                            fin: c.fin,
-                            bytes: c.bytes,
-                        })
-                        .is_err()
+                if let Some((tx, queued)) = chans.get(&ch) {
+                    // ★ 수신 대기 상한(T-96) — 소유자가 꺼내 가지 않아 넘치면 이 채널만 닫는다.
+                    let n = c.bytes.len();
+                    let over =
+                        queued.fetch_add(n, Ordering::Relaxed).saturating_add(n) > RX_QUEUE_CAP;
+                    if over {
+                        let _ = tx.send(ChEvent::Closed);
+                    }
+                    if over
+                        || tx
+                            .send(ChEvent::Data {
+                                fin: c.fin,
+                                bytes: c.bytes,
+                            })
+                            .is_err()
                     {
-                        chans.remove(&ch); // 링크가 버려짐 — 서버에도 닫기 통지
+                        chans.remove(&ch); // 링크가 버려짐(또는 넘침) — 서버에도 닫기 통지
                         let _ = session.send(&ch_msg(Kind::CloseCh, ch));
                     }
                 }
@@ -945,8 +1060,16 @@ fn actor(
                     continue;
                 };
                 let (tx, rx) = std::sync::mpsc::channel();
-                chans.insert(ch, tx);
-                let link = RelayLink::new(ch, cmd_tx.clone(), rx, cfg.max_frame);
+                let queued = Arc::new(AtomicUsize::new(0));
+                chans.insert(ch, (tx, Arc::clone(&queued)));
+                let link = RelayLink::new(
+                    ch,
+                    cmd_tx.clone(),
+                    rx,
+                    cfg.max_frame,
+                    Arc::clone(&cfg.gauge),
+                    queued,
+                );
                 if incoming_tx
                     .send(RelayIncoming {
                         link,
@@ -969,8 +1092,16 @@ fn actor(
                     match (status, c.ch) {
                         (proto::STATUS_OK, Some(ch)) => {
                             let (tx, rx) = std::sync::mpsc::channel();
-                            chans.insert(ch, tx);
-                            let link = RelayLink::new(ch, cmd_tx.clone(), rx, cfg.max_frame);
+                            let queued = Arc::new(AtomicUsize::new(0));
+                            chans.insert(ch, (tx, Arc::clone(&queued)));
+                            let link = RelayLink::new(
+                                ch,
+                                cmd_tx.clone(),
+                                rx,
+                                cfg.max_frame,
+                                Arc::clone(&cfg.gauge),
+                                queued,
+                            );
                             let _ = resp.try_send(Ok((link, ep_to_sock(c.ep))));
                         }
                         (proto::STATUS_OK, None) => {
@@ -984,7 +1115,7 @@ fn actor(
             }
             Kind::ChClosed => {
                 let Ok(c) = Channel::decode(&env) else { break };
-                if let Some(tx) = c.ch.and_then(|ch| chans.remove(&ch)) {
+                if let Some((tx, _)) = c.ch.and_then(|ch| chans.remove(&ch)) {
                     let _ = tx.send(ChEvent::Closed);
                 }
             }
@@ -1010,7 +1141,7 @@ fn actor(
         }
     }
     // 세션 죽음 = 전 채널 종료 통지(수신자들이 Closed를 본다).
-    for (_, tx) in chans.drain() {
+    for (_, (tx, _)) in chans.drain() {
         let _ = tx.send(ChEvent::Closed);
     }
     for (_, resp) in pending.drain(..) {
@@ -1033,10 +1164,21 @@ pub struct RelayLink {
     server_ip: Option<IpAddr>,
     /// 조립 프레임 상한(Welcome.limits.max_frame).
     max_frame: usize,
+    /// 액터 송신 대기 게이지(T-96 · 연결 공용) — 넘치면 `send`가 기다린다.
+    gauge: Arc<SendGauge>,
+    /// 액터가 넣고 내가 아직 안 꺼낸 조각 바이트(T-96) — 액터가 상한을 본다.
+    rx_queued: Arc<AtomicUsize>,
 }
 
 impl RelayLink {
-    fn new(ch: u32, cmd_tx: Sender<Cmd>, rx: Receiver<ChEvent>, max_frame: usize) -> Self {
+    fn new(
+        ch: u32,
+        cmd_tx: Sender<Cmd>,
+        rx: Receiver<ChEvent>,
+        max_frame: usize,
+        gauge: Arc<SendGauge>,
+        rx_queued: Arc<AtomicUsize>,
+    ) -> Self {
         Self {
             ch,
             cmd_tx,
@@ -1046,6 +1188,8 @@ impl RelayLink {
             recv_timeout: None,
             server_ip: None,
             max_frame,
+            gauge,
+            rx_queued,
         }
     }
 
@@ -1075,12 +1219,22 @@ impl Link for RelayLink {
         if self.closed || frame.len() > self.max_frame {
             return Err(LinkError::Closed);
         }
+        // ★ 역압(T-96) — 액터가 소켓에 넘기지 못한 바이트가 상한을 넘으면 자리가 날 때까지 기다린다.
+        //   시간 초과·액터 종료면 링크를 닫는다(이 프레임은 종단 Noise가 이미 번호를 매겼다 —
+        //   빠뜨리고 이어 갈 수 없다).
+        if !self.gauge.reserve(frame.len(), SEND_WAIT_MAX) {
+            self.closed = true;
+            return Err(LinkError::Closed);
+        }
         self.cmd_tx
             .send(Cmd::Send {
                 ch: self.ch,
                 frame: frame.to_vec(),
             })
-            .map_err(|_| LinkError::Closed)
+            .map_err(|_| {
+                self.gauge.release(frame.len());
+                LinkError::Closed
+            })
     }
 
     fn recv(&mut self) -> Result<Vec<u8>, LinkError> {
@@ -1090,6 +1244,7 @@ impl Link for RelayLink {
         loop {
             match self.next_event()? {
                 ChEvent::Data { fin, bytes } => {
+                    self.rx_queued.fetch_sub(bytes.len(), Ordering::Relaxed);
                     if self.buf.len() + bytes.len() > self.max_frame {
                         self.closed = true; // 프레임 상한 위반 = 프로토콜 오류(fail-closed)
                         return Err(LinkError::Closed);
@@ -1889,6 +2044,105 @@ pub fn attach(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn send_gauge_admits_up_to_cap_then_times_out() {
+        let g = SendGauge::new(100);
+        assert!(g.reserve(60, Duration::ZERO));
+        assert!(g.reserve(40, Duration::ZERO));
+        assert!(
+            !g.reserve(1, Duration::from_millis(20)),
+            "상한을 넘으면 기다리다 실패"
+        );
+        g.release(40);
+        assert!(g.reserve(30, Duration::ZERO));
+    }
+
+    #[test]
+    fn send_gauge_lets_one_oversized_frame_through_when_empty() {
+        let g = SendGauge::new(100);
+        assert!(
+            g.reserve(1000, Duration::ZERO),
+            "줄이 비었으면 큰 프레임도 하나는 지나간다"
+        );
+        assert!(!g.reserve(1, Duration::ZERO));
+        g.release(1000);
+        assert!(g.reserve(1, Duration::ZERO));
+    }
+
+    #[test]
+    fn send_gauge_release_wakes_a_waiting_sender() {
+        let g = Arc::new(SendGauge::new(100));
+        assert!(g.reserve(100, Duration::ZERO));
+        let g2 = Arc::clone(&g);
+        let waiter = std::thread::spawn(move || g2.reserve(50, Duration::from_secs(10)));
+        std::thread::sleep(Duration::from_millis(30));
+        g.release(100);
+        assert!(
+            waiter.join().expect("대기 스레드"),
+            "자리가 나면 깨어나 잡는다"
+        );
+    }
+
+    #[test]
+    fn send_gauge_close_fails_waiters_at_once() {
+        let g = Arc::new(SendGauge::new(100));
+        assert!(g.reserve(100, Duration::ZERO));
+        let g2 = Arc::clone(&g);
+        let t0 = std::time::Instant::now();
+        let waiter = std::thread::spawn(move || g2.reserve(50, Duration::from_secs(30)));
+        std::thread::sleep(Duration::from_millis(30));
+        drop(GaugeCloser(Arc::clone(&g)));
+        assert!(
+            !waiter.join().expect("대기 스레드"),
+            "액터가 끝나면 실패로 깨어난다"
+        );
+        assert!(t0.elapsed() < Duration::from_secs(5));
+        assert!(!g.reserve(1, Duration::ZERO), "닫힌 뒤에는 받지 않는다");
+    }
+
+    /// 링크 한 쌍(액터 없이) — 송신은 게이지에 막히고, 수신은 꺼낸 만큼 대기 바이트가 준다.
+    #[test]
+    fn relay_link_send_blocks_on_gauge_and_recv_drains_the_rx_count() {
+        let (cmd_tx, cmd_rx) = std::sync::mpsc::channel::<Cmd>();
+        let (ev_tx, ev_rx) = std::sync::mpsc::channel::<ChEvent>();
+        let gauge = Arc::new(SendGauge::new(8));
+        let queued = Arc::new(AtomicUsize::new(0));
+        let mut link = RelayLink::new(
+            7,
+            cmd_tx,
+            ev_rx,
+            1024,
+            Arc::clone(&gauge),
+            Arc::clone(&queued),
+        );
+        assert!(link.send(&[0u8; 8]).is_ok());
+        // 액터 구실 — 조금 뒤 한 프레임을 "보냈다"고 알린다.
+        let g2 = Arc::clone(&gauge);
+        let actor = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(30));
+            let Ok(Cmd::Send { frame, .. }) = cmd_rx.recv() else {
+                return 0;
+            };
+            g2.release(frame.len());
+            match cmd_rx.recv() {
+                Ok(Cmd::Send { frame, .. }) => frame.len(),
+                _ => 0,
+            }
+        });
+        assert!(link.send(&[1u8; 4]).is_ok(), "자리가 나면 이어서 나간다");
+        assert_eq!(actor.join().expect("액터 스레드"), 4);
+
+        queued.fetch_add(5, Ordering::Relaxed);
+        assert!(ev_tx
+            .send(ChEvent::Data {
+                fin: true,
+                bytes: vec![9u8; 5],
+            })
+            .is_ok());
+        assert_eq!(link.recv().ok(), Some(vec![9u8; 5]));
+        assert_eq!(queued.load(Ordering::Relaxed), 0);
+    }
 
     #[test]
     fn rid_is_stable_and_rotates() {
