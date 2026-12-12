@@ -4,6 +4,16 @@
 
 ---
 
+## 2026-12-13 6차 (windows · LAPTOP-V3NOGHF6) — 릴레이 경로 실측 ✅ · 설치본 0.2.14 · main 로컬 병합 `007b56b`(미push)
+
+**변경**: LAN 끄기 시험 스위치 `NEXA_CLIP_TEST_NO_LAN` · `sync-cmd-e2e.sh` 릴레이 모드(`SYNC_E2E_RELAY=<서버>` · 8MB) · 시각 정규식 수정 — `7ba4a31` · `dba1129`.
+**검증**: test 462/0/3 · check-3os ✓ · LAN 10/0 · **relay 10/0 ×2**(beepd.sosomlab.com · 폭주 최신 도착 · 8MB ≈7.1초 · 손실·끊김 0).
+**설치본**: **0.2.14**(0.2.13에서 교체 · PID 21620 · HKCU Run 설치본) · win-e2e = S1·S2 ✓ / S3 안전 중단(관리자 pwsh가 앞) / S4~S8 미실행.
+**다음 릴리스 대기분(v0.2.15 후보)**: T-100 · T-96 · T-101 1차 + 시험 스위치 2종(`NEXA_CLIP_TEST_ISOLATE` · `NEXA_CLIP_TEST_NO_LAN`) · `clip.pushn` · `sync-cmd-e2e.sh`(LAN·릴레이).
+**남은 것**: P2-28 눈 판정(사용자) · win-e2e 재실행(관리자 창 없을 때) · T-98(Linux VM) · `RX_QUEUE_CAP` 초과·T-100 덮어쓰기 실측 미관찰 · push = 사용자 확인 대기 → [journal 12-13 6차](journal/2026-12-13.md).
+
+---
+
 ## 2026-12-13 5차 (windows · LAPTOP-V3NOGHF6) — 동기화 비접촉 실측 ✅(LAN) · main 병합 `feb8fcf`
 
 **변경**: 시험 격리 스위치 `NEXA_CLIP_TEST_ISOLATE`(감시 스냅숏 버림 · 수신·사전 캐시 게시 생략) · 기동 명령 `clip.pushn:<바이트>` · `scripts/sync-cmd-e2e.sh`(격리 프로필 2개 LAN 직결 · 10판정) — `6822a28`.

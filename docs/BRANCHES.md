@@ -4,6 +4,7 @@
 
 | 브랜치 | 생성 | 병합 | 커밋 수 | 요약 |
 |---|---|---|---:|---|
+| `feat/test-no-lan-12-13` | 2026-12-13 | 2026-12-13 → main `--no-ff` 병합 `007b56b`(개발 · 로컬 · **미push**) | 2 | `7ba4a31` LAN 끄기 시험 스위치 `NEXA_CLIP_TEST_NO_LAN` · sync-cmd-e2e 릴레이 모드 · `dba1129` 시각 정규식(협업 지적) · 협업 검증 relay 10/0 ×2 |
 | `feat/test-isolate-12-13` | 2026-12-13 | 2026-12-13 → main `--no-ff` 병합 `feb8fcf`(개발 · rebase 뒤 협업 push) | 1 | `6822a28` 시험 격리 스위치 `NEXA_CLIP_TEST_ISOLATE`(감시·수신 게시·사전 캐시 게시 차단) · 기동 명령 `clip.pushn` · `scripts/sync-cmd-e2e.sh` 10판정 · 협업 검증 462/0/3 · check-3os ✓ · sync-cmd-e2e 10/0 ×2 |
 | `fix/sync-bounds-12-13` | 2026-12-13 | 2026-12-13 → main `--no-ff` 병합 `fb0eafb`(협업 · push `f010cc3..fb0eafb` · ci `48999157960` ✓) | 8 | `b5a057b` T-101 1차(협업) · `05afff8` T-100 · `0512387` T-96 1/3 · `5540e08` · `de5a031` T-96 2/3·3/3 · + 기록(협업) · Windows V2 462/0/3 |
 | `fix/popup-open-flicker-12-12` | 2026-12-12 | 2026-12-12 → main `--no-ff` 병합 `543a874`(개발 · push `…9406cff` · ci `48986751016` ✓ · **태그 `v0.2.14` = `9406cff`** · release `48986946654` 12/12 ✓) | 1 | `fbf957f` 팝업을 숨긴 채 만들고 첫 그리기 뒤에 보임 — 팝업 앞에 빈 창이 떴다 사라지던 것(Windows 신고 · `popup_win::open` `with_visible(false)` → 투명도·서피스 → 첫 프레임 → `set_visible(true)` · 덤프 `focused=`) · mac 녹화 한 프레임 완성 · popup-cmd-e2e 8/8 · test 450/0/2 · check-3os ✓ · Windows 실기 미검증 · 12-12 7차 기록(협업) |
