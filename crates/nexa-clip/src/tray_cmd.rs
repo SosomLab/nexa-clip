@@ -381,6 +381,17 @@ pub(crate) fn xfer_policy(conf: &Settings) -> crate::xfer::Policy {
 }
 
 /// 이 OS의 붙여넣기 키 표기(알림 문구).
+/// ★ 시험 격리(12-13 · T-96 후속 동기화 실측) — `NEXA_CLIP_TEST_ISOLATE`가 있으면 이 인스턴스는
+/// **실제 클립보드를 읽지도 쓰지도 않는다**: ① 감시가 잡은 스냅숏을 버린다(사용자가 복사한 것이 시험
+/// 프로필 이력·시험 피어로 가지 않는다) ② 동기화로 받은 항목을 이력에만 넣고 게시하지 않는다(사용자
+/// 클립보드를 덮지 않는다 · 파일 사전 캐시 완료 게시 포함). 기동 명령 `clip.push`는 그대로 이력·전파를
+/// 탄다 — 같은 PC의 격리 프로필 두 개로 동기화 경로를 비접촉 실측하는 용도(`scripts/sync-cmd-e2e.sh`).
+/// 사용자가 직접 고른 붙여넣기·복사 동작은 막지 않는다(시험은 그 키를 보내지 않는다).
+fn test_isolated() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("NEXA_CLIP_TEST_ISOLATE").is_some_and(|v| !v.is_empty()))
+}
+
 /// ★ 로그에 적는 항목 표기(10-05 · T-69) — 기본은 **종류만**, 내용 미리보기는 진단 모드
 /// (`NEXA_CLIP_DIAG`)에서만 적는다.
 ///
@@ -2212,6 +2223,10 @@ impl Shell {
             println!("동기화: 클립보드 게시 생략 — 지금 클립보드의 서식 글과 같은 글의 평문입니다");
             return;
         }
+        if test_isolated() {
+            println!("동기화: 클립보드 게시 생략 — 시험 격리(NEXA_CLIP_TEST_ISOLATE)");
+            return;
+        }
         self.history.expect_echo(0);
         publish_remote(reps);
     }
@@ -2471,7 +2486,7 @@ impl Shell {
             //   "수신측은 바로 시스템 클립보드에 반영"을 파일에도. 맨 앞이 아니면 사용자의 더 새 클립보드를
             //   덮지 않는다(배지 `[캐시됨]` · 고르면 즉시). 09-12 4차가 껐던 게시를 5차 구조 가드 위에서 되살린 것.
             let newest = self.history.get(0).is_some_and(|it| it.id == item_id);
-            if newest {
+            if newest && !test_isolated() {
                 if self.publish_cached(item_id, PasteAs::Original) {
                     println!(
                         "[{}] 파일 공유: 사전 캐시 완료 — 최신 항목이라 클립보드 게시(이 PC에서 바로 붙여넣기 가능)",
@@ -2745,6 +2760,7 @@ impl Shell {
     ///   | 명령 | 하는 일 |
     ///   |---|---|
     ///   | `clip.push:<글>` | 글 한 항목을 **캡처 경로 그대로**(`on_captured`) 이력에 넣는다 — 팝업이 떠 있으면 이력 변경 통지가 간다 |
+    ///   | `clip.pushn:<바이트>` | 그 크기의 글 한 항목(`pushn-<바이트>-xxx…` · 상한 64MiB)을 같은 길로 넣는다 — 큰 항목 전파 시험(env 길이 한계 때문에 내용 대신 크기) |
     ///   | `popup.open` | 팝업을 연다(포커스 기억·커서 위치 없이 · 포커스를 잃어도 닫히지 않는다) |
     ///   | `popup.key:up` · `popup.key:down` | 선택 한 칸(실제 ↑/↓와 같은 본문) |
     ///   | `popup.key:rich` · `popup.key:compact` · `popup.key:plain` | 보기 전환(`key.view_*`와 같은 본문 · `ui.popup_view` 저장) |
@@ -2762,6 +2778,22 @@ impl Shell {
                 reps: vec![nclip_core::RawRep {
                     format: "text/plain".to_string(),
                     data: text.as_bytes().to_vec(),
+                }],
+                source_app: None,
+                concealed: false,
+                seq: 0,
+            };
+            self.on_captured(Box::new(snap), None);
+        } else if let Some(arg) = id.strip_prefix("clip.pushn:") {
+            // ★ 큰 항목(12-13 · 동기화 실측) — Windows env 한 변수 32,767자 한계라 내용 대신 크기를 받는다.
+            let n = arg.parse::<usize>().unwrap_or(0).min(64 << 20);
+            let mut data = format!("pushn-{n}-").into_bytes();
+            let len = data.len().max(n);
+            data.resize(len, b'x');
+            let snap = ClipSnapshot {
+                reps: vec![nclip_core::RawRep {
+                    format: "text/plain".to_string(),
+                    data,
                 }],
                 source_app: None,
                 concealed: false,
@@ -3468,7 +3500,16 @@ pub(crate) fn run() {
     let mut watch = PlatformWatch::new();
     if matches!(watch.capability(), WatchCapability::Supported { .. }) {
         let proxy = el.create_proxy();
+        if test_isolated() {
+            println!(
+                "시험 격리: 켜짐(NEXA_CLIP_TEST_ISOLATE) — 실제 클립보드를 읽지도 쓰지도 않습니다(감시 스냅숏 버림 · 수신 게시 생략)"
+            );
+        }
         match watch.start(Box::new(move |snap| {
+            // ★ 시험 격리(12-13) — 실제 클립보드에서 잡힌 것은 시험 프로필에 들이지 않는다.
+            if test_isolated() {
+                return;
+            }
             // ★ 스냅숏은 상한 있는 줄에(12-12) — 같은 내용의 연속은 합치고, 새 칸이 생겼을 때만 깨운다.
             if has_content(&snap.reps) && crate::capq::push(snap) {
                 let _ = proxy.send_event(ShellEvent::Captured);
