@@ -4,6 +4,15 @@
 
 ---
 
+## 2026-12-12 4차 (mac) — mac 최상위 고정 창 캡처 수정 · 팝업 보기 전환 키 → main 로컬 병합 `8e5f288`(**미push**)
+
+**상태**: main = origin보다 앞섬(병합 `8e5f288` + 이 기록 · **push는 사용자 지시 대기**) · 미배포 = v0.2.12 후보.
+**내용**: ① `2290b16` mac에서 `ui.always_on_top`=on인 우리 창이 창 캡처 도구(Shottr)에 안 잡히던 것 — macOS는 창 레벨 = 창 층이라 floating(층 3)을 건너뜀 → 우리 창 묶음에 포커스가 있는 동안은 일반 층(실측 layer 0 ↔ 3) · Windows·X11 무관 ② `92b6df7` 팝업에서도 보기 전환 키(`key.view_*` · 기본 Alt+1/2/3) · 바꾼 보기는 `ui.popup_view`에 저장 · popup-cmd-e2e 8/8.
+**검증**: `cargo test -p nexa-clip` 84/0/1 · check-3os ✓(전체 workspace 시험은 T-101 때문에 생략).
+**☐ 다음**: push(사용자 지시) · 사용자 실기 [21 §15](21-manual-test.md) P2-26(Shottr · "아무 창" 호버 모드 미확인) · P2-27(팝업 Alt+숫자) · 3차 잔여(winget 병합 · choco 스캔·승인 · mac 0.2.11 "Windows App" 실기) → [journal 12-12 4차](journal/2026-12-12.md).
+
+---
+
 ## 2026-12-12 3차 (mac) — v0.2.11 게시 검수 진행 재조회 · 정리 · 문서만
 
 **상태**: main = origin(+ 이 기록) · 코드 변경 0 · 시험 인스턴스·임시 파일 0 · 이 mac 설치본 = brew 0.2.11 · 미실행.
