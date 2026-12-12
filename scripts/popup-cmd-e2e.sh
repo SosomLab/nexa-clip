@@ -36,6 +36,8 @@ CMDS=(
   "clip.push:delta" "popup.dump:$D/3.txt"            # ③ 열린 채 새 항목 — 선택은 같은 항목에 남는다
   "popup.key:up" "popup.dump:$D/4.txt"               # ④ 그 자리에서 ↑ — 한 칸 위(맨 위로 튀지 않는다)
   "popup.close" "popup.open" "clip.push:echo" "popup.dump:$D/5.txt"   # ⑤ 손대지 않은 팝업은 새 항목을 따라간다
+  "popup.key:plain" "popup.dump:$D/6.txt"            # ⑥ 열린 채 보기 전환(12-12) — 검색어로 새지 않는다
+  "popup.close" "popup.open" "popup.dump:$D/7.txt"   # ⑦ 다시 열어도 바꾼 보기(ui.popup_view 저장)
   "popup.close" "shell.quit"
 )
 JOINED="$(IFS=,; echo "${CMDS[*]}")"
@@ -66,10 +68,16 @@ ID2=$(val 2.txt sel_id)
 [ "$(val 5.txt rows)" = "5" ] && [ "$(val 5.txt sel)" = "0" ] && [ "$(val 5.txt sel_label)" = "echo" ] && [ "$(val 5.txt nav_moved)" = "false" ] \
   && ok "⑤ 손대지 않은 팝업 → 새 항목 선택(echo)" \
   || bad "⑤ rows=$(val 5.txt rows) sel=$(val 5.txt sel) sel_label=$(val 5.txt sel_label) nav_moved=$(val 5.txt nav_moved)"
-# ⑥ 종료 · 명령 수 · 모르는 명령 0
+# ⑥ 열린 채 보기 전환(12-12) — 보기만 바뀌고 검색어·선택은 그대로
+[ "$(val 5.txt view)" = "rich" ] && [ "$(val 6.txt view)" = "plain" ] && [ -z "$(val 6.txt query)" ] && [ "$(val 6.txt sel_label)" = "echo" ] \
+  && ok "⑥ key:plain → view rich→plain(검색어 빈 채 · 선택 유지)" \
+  || bad "⑥ view=$(val 5.txt view)→$(val 6.txt view) query=$(val 6.txt query) sel_label=$(val 6.txt sel_label)"
+# ⑦ 닫았다 열어도 바꾼 보기(ui.popup_view 저장)
+[ "$(val 7.txt view)" = "plain" ] && ok "⑦ 다시 열기 → view=plain(저장됨)" || bad "⑦ view=$(val 7.txt view)"
+# ⑧ 종료 · 명령 수 · 모르는 명령 0
 NCMD=$(grep -c '기동 명령:' "$D/console.log"); NUNK=$(grep -c -E '모름|모르는' "$D/console.log")
 [ "$RC" -eq 0 ] && [ "$NCMD" -eq "${#CMDS[@]}" ] && [ "$NUNK" -eq 0 ] \
-  && ok "⑥ exit 0 · 기동 명령 ${NCMD}/${#CMDS[@]} · 모르는 명령 0" || bad "⑥ exit=$RC · 기동 명령 $NCMD/${#CMDS[@]} · 모르는 명령 $NUNK"
+  && ok "⑧ exit 0 · 기동 명령 ${NCMD}/${#CMDS[@]} · 모르는 명령 0" || bad "⑧ exit=$RC · 기동 명령 $NCMD/${#CMDS[@]} · 모르는 명령 $NUNK"
 
 echo "결과: 통과 $PASS · 실패 $FAIL · 덤프·콘솔 = $D"
 [ "$FAIL" -eq 0 ] || tail -15 "$D/console.log"

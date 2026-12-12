@@ -2705,6 +2705,7 @@ impl Shell {
     ///   | `clip.push:<글>` | 글 한 항목을 **캡처 경로 그대로**(`on_captured`) 이력에 넣는다 — 팝업이 떠 있으면 이력 변경 통지가 간다 |
     ///   | `popup.open` | 팝업을 연다(포커스 기억·커서 위치 없이 · 포커스를 잃어도 닫히지 않는다) |
     ///   | `popup.key:up` · `popup.key:down` | 선택 한 칸(실제 ↑/↓와 같은 본문) |
+    ///   | `popup.key:rich` · `popup.key:compact` · `popup.key:plain` | 보기 전환(`key.view_*`와 같은 본문 · `ui.popup_view` 저장) |
     ///   | `popup.dump:<파일>` | 팝업 상태(`이름=값` 줄)를 파일로 |
     ///   | `popup.close` | 팝업을 닫는다 |
     ///   | `main.open` | 메인창을 연다(트레이 "열기"와 같은 길 · 12-12 창 층 측정용) |
@@ -2736,6 +2737,18 @@ impl Shell {
             match k {
                 "up" => self.popup.nav_step(false),
                 "down" => self.popup.nav_step(true),
+                // ★ 보기 전환(12-12) — 실제 키(`key.view_*`)와 같은 본문 · 저장까지.
+                v @ ("rich" | "compact" | "plain") => {
+                    if let Some(m) = nexa_ctl::ViewMode::from_code(v) {
+                        if self.popup.switch_view(m) {
+                            self.app.conf.set(
+                                "ui.popup_view",
+                                m.code().to_string(),
+                                Instant::now(),
+                            );
+                        }
+                    }
+                }
                 _ => eprintln!("기동 명령: 모르는 키 — {k}"),
             }
         } else if let Some(path) = id.strip_prefix("popup.dump:") {
@@ -2915,6 +2928,11 @@ impl ApplicationHandler<ShellEvent> for Shell {
                     }
                 }
                 // ★ 팝업 → 메인창(11-08 · T-47 잔여 · `key.main_window`) — 팝업은 닫고(포커스 복원 · 붙여넣기 없음) 트레이 "열기"와 같은 길.
+                PopupAction::SetViewMode(code) => {
+                    self.app
+                        .conf
+                        .set("ui.popup_view", code.to_string(), Instant::now());
+                }
                 PopupAction::OpenMain => {
                     self.close_popup();
                     let _ = self.proxy.send_event(ShellEvent::Open);
