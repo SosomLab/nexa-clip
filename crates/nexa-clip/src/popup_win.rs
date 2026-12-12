@@ -65,6 +65,8 @@ pub(crate) enum PopupAction {
     /// ★ 선택 항목 삭제(11-08 · T-47 잔여 · `key.delete` 공용 · CopyQ/Maccy 관례) — 셸이 이력·저장소에서 지우고 팝업은
     ///   **열린 채** 같은 자리(다음 행)를 고른다(`on_item_removed`).
     Delete(u64),
+    /// ★ 보기 전환(12-12 · `key.view_*`) — 팝업은 이미 바꿨다 · 셸이 `ui.popup_view`에 저장한다(값 = 보기 코드).
+    SetViewMode(&'static str),
     /// ★ 메인창 열기(11-08 · T-47 잔여 · `key.main_window`) — 셸이 팝업을 닫고(포커스 복원 · 붙여넣기 없음) 메인창을 띄운다.
     OpenMain,
     /// ★ 붙여넣기 스택(09-03 ③ — Ditto 화법): 담은 순서대로 **순차** 붙여넣기.
@@ -456,8 +458,9 @@ impl Popup {
         };
         let sel = self.rows.get(self.sel);
         let mut out = format!(
-            "open={}\nrows={}\nsel={}\nsel_id={}\nsel_hist={}\nsel_label={}\nscroll={}\nmax_scroll={}\nnav_moved={}\nquery={}\n",
+            "open={}\nview={}\nrows={}\nsel={}\nsel_id={}\nsel_hist={}\nsel_label={}\nscroll={}\nmax_scroll={}\nnav_moved={}\nquery={}\n",
             self.is_open(),
+            self.view.code(),
             self.rows.len(),
             self.sel,
             sel.map_or(0, |r| r.id),
@@ -560,6 +563,22 @@ impl Popup {
 
     pub(crate) fn set_view_code(&mut self, code: &str) {
         self.view = ViewMode::from_code(code).unwrap_or(ViewMode::Rich);
+    }
+
+    /// ★ 열린 채 보기 전환(12-12 사용자 — 메인창과 같은 `key.view_*`) — 행 높이가 바뀌니 오프셋을 다시 만들고
+    ///   선택 행을 화면 안에 둔다. 같은 보기면 `false`(저장 생략).
+    pub(crate) fn switch_view(&mut self, v: ViewMode) -> bool {
+        if self.view == v {
+            return false;
+        }
+        self.view = v;
+        self.row_intent.clear();
+        self.row_fade.set(None);
+        self.sync_offsets();
+        self.scroll = self.scroll.min(self.max_scroll());
+        self.ensure_visible();
+        self.redraw();
+        true
     }
 
     /// ★ 저장된 크기(물리 px) — 열기 전에 셸이 넣는다(09-02 "마지막 크기 기억").
@@ -1528,6 +1547,21 @@ impl Popup {
                     }
                     if self.keymap.is("key.main_window", c) {
                         return PopupAction::OpenMain;
+                    }
+                    // ★ 보기 전환(12-12 사용자 — 메인창과 같은 키 · 기본 Alt+1/2/3) — 글자 입력 분기보다 앞이라
+                    //   숫자가 검색어로 새지 않는다. 바뀐 보기는 셸이 `ui.popup_view`에 저장한다.
+                    const VIEWS: [(&str, ViewMode); 3] = [
+                        ("key.view_rich", ViewMode::Rich),
+                        ("key.view_compact", ViewMode::Compact),
+                        ("key.view_plain", ViewMode::Plain),
+                    ];
+                    if let Some((_, v)) = VIEWS.iter().copied().find(|(k, _)| self.keymap.is(k, c))
+                    {
+                        return if self.switch_view(v) {
+                            PopupAction::SetViewMode(v.code())
+                        } else {
+                            PopupAction::None
+                        };
                     }
                     // ★ 번호 선택(09-07 사용자 확정 · FR-P-8) — **보이는 순서** N번째(필터 후 · 핀 구획 포함)를
                     //   **원본 그대로**. 수식 키를 쥔 채 치므로 "Ctrl = 개체" 변형은 적용하지 않는다(Maccy `⌘n`).
