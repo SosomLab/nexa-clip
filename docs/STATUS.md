@@ -4,6 +4,14 @@
 
 ---
 
+## 2026-12-13 8차 (windows · LAPTOP-V3NOGHF6) — Windows E2E 원인 판정 · 입력 수단 수정 `a1e9879`
+
+**Windows E2E**: 실행 4회 · 원인 = **승격 셸**(elevated=True)에서 SendKeys가 전역 단축키·winit 팝업 Enter를 못 보냄(확인) → `keybd_event` 화음으로 S3 0.19s · S4 붙여넣기 ✓ ×2 · 팝업 전면·활성·포커스 정상(v0.2.14 포커스 회귀 아님) · 🔶 S5b 포그라운드 중단(설정 창이 앞에 못 옴) 미해결 · 모든 단계 한 번 이상 통과 · **단일 실행 8/8 미완**.
+**설치본**: 0.2.14 · PID 2032(실행마다 재기동) · HKCU Run 설치본.
+**다음**: S5 Alt 탭 재시도 수정(미커밋) 검증 = 사용자가 설치본을 끈 시간 → [journal 12-13 8차](journal/2026-12-13.md).
+
+---
+
 ## 2026-12-13 7차 (windows · LAPTOP-V3NOGHF6) — 큰 폭주 ④ · T-100 종결(안전망) · main 로컬 병합 `6ebbdd1`(미push)
 
 **변경**: `sync-cmd-e2e.sh` 판정 ④ 큰 폭주(LAN · 1MB×12) — `cf6e59e`(스크립트만).

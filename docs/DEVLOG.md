@@ -2,6 +2,8 @@
 
 > 시간 역순. 항목당 1~2줄. **상세는 [journal](journal/)**, 여기는 요약 + 링크.
 
+## 2026-12-13 (8차 · windows · LAPTOP-V3NOGHF6) — Windows E2E 원인 판정: 승격 셸의 SendKeys는 전역 단축키(WM_HOTKEY)·winit 팝업 Enter를 못 보냄(확인) → `keybd_event` 화음(`a1e9879` · 협업) · S3·S4 ✓ ×2 · 팝업 포커스 정상(fbf957f 회귀 아님) · S5b 포그라운드 중단 미해결 · 실행 4회(6/8 → 7/8 → S1~S5a ✓ ×2) · 단일 8/8 미완 · [journal](journal/2026-12-13.md) 8차
+
 ## 2026-12-13 (7차 · windows · LAPTOP-V3NOGHF6) — 큰 폭주 ④(1MB×12 · LAN) 11/0 ×2 · 셸 대기 칸 생략 0 → T-100 = 안전망으로 종결(단위 시험 6) · T-96 3/3 종결 제안 · CI `49002345027` ✓ · win-e2e 미실행(설치본이 단축키 보유) · 이 PC WSL·VM 없음(T-98 = 다른 PC) · main 로컬 병합 `6ebbdd1`(미push) · [journal](journal/2026-12-13.md) 7차
 
 ## 2026-12-13 (6차 · windows · LAPTOP-V3NOGHF6) — 릴레이 경로 실측 ✅ — LAN 끄기 스위치 `NEXA_CLIP_TEST_NO_LAN` + sync-cmd-e2e 릴레이 모드(`7ba4a31` · `dba1129` · 개발) · 협업 흐름 7단계 ✓(462/0/3 · check-3os · LAN 10/0 · relay 10/0 ×2 · 8MB ≈7.1초) · T-96 1/3·2/3 실측 동작 확인 · 3/3·T-100 미관찰 · 설치본 0.2.13 → 0.2.14 · win-e2e S3 안전 중단 · main 로컬 병합 `007b56b`(미push) · [journal](journal/2026-12-13.md) 6차
