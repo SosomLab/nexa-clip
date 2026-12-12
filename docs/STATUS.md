@@ -4,15 +4,24 @@
 
 ---
 
+## 2026-12-13 9차 (windows · LAPTOP-V3NOGHF6) — 마감: 세 저장소 origin 일치 · CI ✓ · 설치본 0.2.14 · 남은 것 = P2-28 · T-98
+
+**상태**: nexa-clip main = origin(이 커밋 push 뒤) · nexa-ui `6d7d7f5` · nexa-license `f33ebef` · 미커밋 0 · 오늘 브랜치 3개 = main에 반영(test-isolate는 rebase 해시 `6822a28`) · 실행 중 = 설치본 **0.2.14**(PID 22316 · ⚠ 협업이 재기동해 승격·VS Code Job 상속 → VS Code 종료 뒤 트레이 종료 → 시작 메뉴 재실행 권장).
+**다음 릴리스 대기분(v0.2.15 후보)**: T-100 · T-96 · T-101 1차 + 시험 스위치 2종(`NEXA_CLIP_TEST_ISOLATE` · `NEXA_CLIP_TEST_NO_LAN`) · 기동 명령 `clip.pushn` · `scripts/sync-cmd-e2e.sh`(LAN·릴레이·④) · `scripts/win-e2e.ps1` 승격 셸 처방(keybd_event · Alt 탭 재시도).
+**검증 요약(12-13)**: test 462/0/3 · check-3os ✓ · sync-cmd-e2e LAN 10~11/0 · relay 10/0 ×2 · win-e2e **8/8** · CI 전부 ✓.
+**남은 것**: P2-28 팝업 깜빡임 눈 판정(사용자 · 포커스 정상 확인됨) · T-98 메인 창 소크(다른 PC Linux VM) · T-30 착수(사용자 결정) → [journal 12-13 9차](journal/2026-12-13.md).
+
+---
+
 ## 2026-12-13 8차 (windows · LAPTOP-V3NOGHF6) — Windows E2E 8/8 ✅ · 입력 수단 수정 `a1e9879` · S5 `9d39bfc`
 
 **Windows E2E**: 실행 4회 · 원인 = **승격 셸**(elevated=True)에서 SendKeys가 전역 단축키·winit 팝업 Enter를 못 보냄(확인) → `keybd_event` 화음으로 S3 0.19s · S4 붙여넣기 ✓ ×2 · 팝업 전면·활성·포커스 정상(v0.2.14 포커스 회귀 아님) · S5 포그라운드 잠금 = 우리 창 전면일 때만 Alt 탭 재시도(`9d39bfc`) → ✅ **12-13 단일 실행 8/8**(02:46 · 승격 셸).
 **설치본**: 0.2.14 · PID 22316(실행마다 재기동) · HKCU Run 설치본.
-**다음**: push = 사용자 확인 대기 · P2-28 눈 판정 · T-98(다른 PC) → [journal 12-13 8차](journal/2026-12-13.md).
+**다음**: push ✓(`76cb247..4b74de5` · ci `49006209557` ✓) · P2-28 눈 판정 · T-98(다른 PC) → [journal 12-13 8차](journal/2026-12-13.md).
 
 ---
 
-## 2026-12-13 7차 (windows · LAPTOP-V3NOGHF6) — 큰 폭주 ④ · T-100 종결(안전망) · main 로컬 병합 `6ebbdd1`(미push)
+## 2026-12-13 7차 (windows · LAPTOP-V3NOGHF6) — 큰 폭주 ④ · T-100 종결(안전망) · main 병합 `6ebbdd1` · push `85d95aa..86751fd`
 
 **변경**: `sync-cmd-e2e.sh` 판정 ④ 큰 폭주(LAN · 1MB×12) — `cf6e59e`(스크립트만).
 **검증**: CI `85d95aa` `49002345027` ✓ · LAN **11/0 ×2**(④ 수신 4건 · 마지막 도착 · 셸 생략 0).
@@ -21,7 +30,7 @@
 
 ---
 
-## 2026-12-13 6차 (windows · LAPTOP-V3NOGHF6) — 릴레이 경로 실측 ✅ · 설치본 0.2.14 · main 로컬 병합 `007b56b`(미push)
+## 2026-12-13 6차 (windows · LAPTOP-V3NOGHF6) — 릴레이 경로 실측 ✅ · 설치본 0.2.14 · main 병합 `007b56b` · push `22ac5d6..85d95aa`
 
 **변경**: LAN 끄기 시험 스위치 `NEXA_CLIP_TEST_NO_LAN` · `sync-cmd-e2e.sh` 릴레이 모드(`SYNC_E2E_RELAY=<서버>` · 8MB) · 시각 정규식 수정 — `7ba4a31` · `dba1129`.
 **검증**: test 462/0/3 · check-3os ✓ · LAN 10/0 · **relay 10/0 ×2**(beepd.sosomlab.com · 폭주 최신 도착 · 8MB ≈7.1초 · 손실·끊김 0).

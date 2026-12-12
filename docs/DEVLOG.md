@@ -2,11 +2,13 @@
 
 > 시간 역순. 항목당 1~2줄. **상세는 [journal](journal/)**, 여기는 요약 + 링크.
 
+## 2026-12-13 (9차 · windows · LAPTOP-V3NOGHF6) — 마감: 세 저장소 origin 일치 · CI ✓ · 설치본 0.2.14만 상주(승격·VS Code Job 상속 → 시작 메뉴 재실행 권장) · 오늘 브랜치 3개 반영 · CLAUDE.md 현 단계 `32fc7c7`(개발) · 문서 표기 정리(미push 잔재 · 차수 · 설치본 버전) · 남은 것 = P2-28 눈 판정 · T-98 다른 PC · [journal](journal/2026-12-13.md) 9차
+
 ## 2026-12-13 (8차 · windows · LAPTOP-V3NOGHF6) — Windows E2E 원인 판정: 승격 셸의 SendKeys는 전역 단축키(WM_HOTKEY)·winit 팝업 Enter를 못 보냄(확인) → `keybd_event` 화음(`a1e9879` · 협업) · S3·S4 ✓ ×2 · 팝업 포커스 정상(fbf957f 회귀 아님) · S5 포그라운드 잠금 = 우리 창 전면일 때만 Alt 탭 재시도(`9d39bfc`) · 실행 5회(6/8 → 7/8 → S1~S5a ✓ ×2 → **8/8 ✓**) · [journal](journal/2026-12-13.md) 8차
 
-## 2026-12-13 (7차 · windows · LAPTOP-V3NOGHF6) — 큰 폭주 ④(1MB×12 · LAN) 11/0 ×2 · 셸 대기 칸 생략 0 → T-100 = 안전망으로 종결(단위 시험 6) · T-96 3/3 종결 제안 · CI `49002345027` ✓ · win-e2e 미실행(설치본이 단축키 보유) · 이 PC WSL·VM 없음(T-98 = 다른 PC) · main 로컬 병합 `6ebbdd1`(미push) · [journal](journal/2026-12-13.md) 7차
+## 2026-12-13 (7차 · windows · LAPTOP-V3NOGHF6) — 큰 폭주 ④(1MB×12 · LAN) 11/0 ×2 · 셸 대기 칸 생략 0 → T-100 = 안전망으로 종결(단위 시험 6) · T-96 3/3 종결 제안 · CI `49002345027` ✓ · win-e2e 미실행(설치본이 단축키 보유) · 이 PC WSL·VM 없음(T-98 = 다른 PC) · main 병합 `6ebbdd1` · push `85d95aa..86751fd` · [journal](journal/2026-12-13.md) 7차
 
-## 2026-12-13 (6차 · windows · LAPTOP-V3NOGHF6) — 릴레이 경로 실측 ✅ — LAN 끄기 스위치 `NEXA_CLIP_TEST_NO_LAN` + sync-cmd-e2e 릴레이 모드(`7ba4a31` · `dba1129` · 개발) · 협업 흐름 7단계 ✓(462/0/3 · check-3os · LAN 10/0 · relay 10/0 ×2 · 8MB ≈7.1초) · T-96 1/3·2/3 실측 동작 확인 · 3/3·T-100 미관찰 · 설치본 0.2.13 → 0.2.14 · win-e2e S3 안전 중단 · main 로컬 병합 `007b56b`(미push) · [journal](journal/2026-12-13.md) 6차
+## 2026-12-13 (6차 · windows · LAPTOP-V3NOGHF6) — 릴레이 경로 실측 ✅ — LAN 끄기 스위치 `NEXA_CLIP_TEST_NO_LAN` + sync-cmd-e2e 릴레이 모드(`7ba4a31` · `dba1129` · 개발) · 협업 흐름 7단계 ✓(462/0/3 · check-3os · LAN 10/0 · relay 10/0 ×2 · 8MB ≈7.1초) · T-96 1/3·2/3 실측 동작 확인 · 3/3·T-100 미관찰 · 설치본 0.2.13 → 0.2.14 · win-e2e S3 안전 중단 · main 병합 `007b56b` · push `22ac5d6..85d95aa` · [journal](journal/2026-12-13.md) 6차
 
 ## 2026-12-13 (5차 · windows · LAPTOP-V3NOGHF6) — 동기화 비접촉 실측 ✅ — 시험 격리 스위치 `NEXA_CLIP_TEST_ISOLATE` + `clip.pushn` + `scripts/sync-cmd-e2e.sh`(`6822a28` · 개발) · 협업 흐름 8단계 전부 ✓(462/0/3 · check-3os · sync-cmd-e2e 10/0 ×2 · popup 8/0 · settings 9/0) · T-96 1/3 피어별 최신 한 칸 LAN 동작 확인(30건 → 3 보냄·27 건너뜀·최신 도착) · T-100 덮어쓰기 미관찰 · 릴레이 미실측 · main 병합 `feb8fcf` · [journal](journal/2026-12-13.md) 5차
 
