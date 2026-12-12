@@ -2,6 +2,8 @@
 
 > 시간 역순. 항목당 1~2줄. **상세는 [journal](journal/)**, 여기는 요약 + 링크.
 
+## 2026-12-12 (7차 · mac) — 팝업 앞 빈 창 깜빡임(Windows 신고) 수정 `fbf957f` = 팝업을 숨긴 채 만들고 첫 그리기 뒤에 보임(병합 `543a874` · 원인 추정 · Windows 해소 여부 미검증 = 사용자 실기) · ★ **v0.2.14 배포**(태그 `9406cff` · release `48986946654` 12/12 ✓ 1차 · 자산 15) · brew `97e8d46` ✓ · pkg.sosomlab.com APT+RPM 0.2.14 ✓ · choco 설치본·포터블·winget skip · 실기 P2-28 · [journal](journal/2026-12-12.md) 7차
+
 ## 2026-12-12 (6차 · mac) — ★ 창 캡처 진짜 원인 = **창 투명도**(alphaValue < 1 → `kCGWindowAlpha` < 1 → 캡처 도구가 건너뜀 · 4차의 창 층 판단은 오판) → `68e8a03` mac 창 알파 1.0 + 창 틀 뷰 알파(병합 `babb5ea`) · ★ **v0.2.13 배포**(태그 `464de84` · release `48983423433` 12/12 ✓ 1차 · 자산 15) · brew `4ec30ff` ✓ · pkg.sosomlab.com APT+RPM 0.2.13 ✓ · choco 설치본·포터블·winget skip(앞 버전 검수 중) · 실기 = 화면 투명 효과·그림자 · [journal](journal/2026-12-12.md) 6차
 
 ## 2026-12-12 (5차 · mac) — ★ **v0.2.12 배포**(태그 `2c136f6` · release `48980539374` 12/12 ✓ 1차 · 자산 15 · ci `48980320023` ✓) · 내용 = mac 최상위 고정 창 캡처 `2290b16` + 팝업 보기 전환 키 `92b6df7` · brew `5d4b80e` ✓ · pkg.sosomlab.com APT+RPM 0.2.12 ✓ · choco 포터블 0.2.11 승인 → 0.2.12 제출 · 설치본 0.2.11 미승인(Scan "Flagged as a Note") → 0.2.12 skip · winget 0.2.11 PR 병합 대기 → skip · [journal](journal/2026-12-12.md) 5차
