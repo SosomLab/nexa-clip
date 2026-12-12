@@ -639,6 +639,7 @@ mod mac_tests {
 
     /// 텍스트(한글·이모지) — `plain_text_reps` 이름 그대로 왕복.
     #[test]
+    #[ignore = "실제 클립보드를 덮어씀 — 수동 실행: cargo test -p nclip-plat -- --ignored mac_tests (T-101)"]
     fn text_roundtrip_echoes_identically() {
         let _t = test_serial();
         let reps = plain_text_reps("nexa-clip mac 왕복 ✓ 한글·이모지 📋");
@@ -653,6 +654,7 @@ mod mac_tests {
 
     /// ★ 다중 표현(표준 UTI + 앱 사설 타입) — Windows 등록 포맷과 같은 계약.
     #[test]
+    #[ignore = "실제 클립보드를 덮어씀 — 수동 실행: cargo test -p nclip-plat -- --ignored mac_tests (T-101)"]
     fn multi_rep_roundtrip_keeps_both() {
         let _t = test_serial();
         let reps = vec![
@@ -676,6 +678,7 @@ mod mac_tests {
 
     /// 이미지(public.png) — 동기화 수신 게시(T-27)와 같은 표현.
     #[test]
+    #[ignore = "실제 클립보드를 덮어씀 — 수동 실행: cargo test -p nclip-plat -- --ignored mac_tests (T-101)"]
     fn png_roundtrip_echoes_identically() {
         let _t = test_serial();
         // 1×1 투명 PNG(최소 유효 서명 + IHDR/IDAT/IEND).
