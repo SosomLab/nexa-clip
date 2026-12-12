@@ -41,6 +41,9 @@ $trayLog = Join-Path $outDir "tray-$stamp.log"
 $trayErr = Join-Path $outDir "tray-$stamp.err"
 $results = [ordered]@{}
 $metrics = [ordered]@{}
+# 승격(관리자) 여부 — 승격 셸에서는 WinForms SendKeys가 전역 단축키를 못 울린다(12-13 · S3는 keybd_event 화음으로 보냄).
+$metrics.elevated = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+Write-Host ("승격(관리자) 셸: {0}" -f $metrics.elevated)
 
 Add-Type @"
 using System;
@@ -60,6 +63,16 @@ public static class W32 {
     [DllImport("user32.dll")] public static extern uint GetDpiForWindow(IntPtr h);
     [DllImport("user32.dll")] static extern bool SetCursorPos(int x, int y);
     [DllImport("user32.dll")] static extern void mouse_event(uint f, uint x, uint y, uint d, UIntPtr e);
+    [DllImport("user32.dll")] static extern void keybd_event(byte vk, byte scan, uint flags, UIntPtr extra);
+    [StructLayout(LayoutKind.Sequential)] public struct GUITHREADINFO { public uint cbSize, flags; public IntPtr hwndActive, hwndFocus, hwndCapture, hwndMenuOwner, hwndMoveSize, hwndCaret; public RECT rcCaret; }
+    [DllImport("user32.dll")] static extern bool GetGUIThreadInfo(uint tid, ref GUITHREADINFO gi);
+    // 진단(12-13): 창 hwnd가 속한 GUI 스레드의 활성·포커스 창 — 판정에는 쓰지 않고 출력만.
+    public static string FocusInfo(IntPtr h) {
+        uint pid; uint tid = GetWindowThreadProcessId(h, out pid);
+        var gi = new GUITHREADINFO(); gi.cbSize = (uint)Marshal.SizeOf(typeof(GUITHREADINFO));
+        if (!GetGUIThreadInfo(tid, ref gi)) return "GetGUIThreadInfo 실패";
+        return string.Format("popup 0x{0:X} · fg 0x{1:X} · active 0x{2:X} · focus 0x{3:X}", h.ToInt64(), GetForegroundWindow().ToInt64(), gi.hwndActive.ToInt64(), gi.hwndFocus.ToInt64());
+    }
     [StructLayout(LayoutKind.Sequential)] public struct RECT { public int L, T, R, B; }
     [StructLayout(LayoutKind.Sequential)] public struct POINT { public int X, Y; }
     public static List<Tuple<IntPtr,string,uint>> Visible() {
@@ -77,6 +90,12 @@ public static class W32 {
     public static IntPtr Fg() { return GetForegroundWindow(); }
     public static string FgTitle() {
         var sb = new StringBuilder(512); GetWindowTextW(GetForegroundWindow(), sb, 512); return sb.ToString();
+    }
+    // 키 화음 — 순서대로 누르고(30ms) 역순으로 뗀다(KEYEVENTF_KEYUP = 2). 하드웨어 입력 경로라 RegisterHotKey가 받는다.
+    public static void Chord(byte[] vks) {
+        foreach (var k in vks) keybd_event(k, 0, 0, UIntPtr.Zero);
+        System.Threading.Thread.Sleep(30);
+        for (int i = vks.Length - 1; i >= 0; i--) keybd_event(vks[i], 0, 2, UIntPtr.Zero);
     }
     public static void Click(int x, int y) {
         SetCursorPos(x, y);
@@ -133,6 +152,17 @@ function Send-To([IntPtr]$Hwnd, [string]$KeysText, [int]$WaitMs = 1500) {
     }
     Start-Sleep -Milliseconds 120
     [System.Windows.Forms.SendKeys]::SendWait($KeysText)
+}
+# Send-To와 같은 포그라운드 확인 뒤 키 화음(keybd_event) — 전역 단축키 전용(12-13).
+function Send-Chord([IntPtr]$Hwnd, [byte[]]$Vks, [int]$WaitMs = 1500) {
+    [void][W32]::SetForegroundWindow($Hwnd)
+    $deadline = (Get-Date).AddMilliseconds($WaitMs)
+    while ([W32]::Fg() -ne $Hwnd -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 50 }
+    if ([W32]::Fg() -ne $Hwnd) {
+        throw ("키 전송 중단 — 대상 창(hwnd {0})이 포그라운드가 아님(지금 '{1}') · 입력을 보내지 않았다" -f $Hwnd, [W32]::FgTitle())
+    }
+    Start-Sleep -Milliseconds 120
+    [W32]::Chord($Vks)
 }
 # ── 붙여넣기 대상 창(10-10 사고 뒤 재설계 · 머리말 🔴) ──
 $script:targetProc = $null; $script:targetHwnd = [IntPtr]::Zero; $script:targetText = ""
@@ -236,14 +266,18 @@ try {
     Start-Sleep -Milliseconds 600
     $metrics.fg_before_hotkey = [W32]::FgTitle()
     $tPop0 = Get-Date
-    Send-To $tgt "+%c" # 기본 Shift+Alt+C(설정이 다르면 이 줄을 맞춘다) — 대상 창이 앞에 있을 때만 누른다
+    # ★ 승격 셸에서 SendKeys("+%c")는 WM_HOTKEY를 못 일으킨다(12-13 · 6/8 S3 — 등록 ✓ · "팝업: 열기" 0줄) →
+    #   전역 단축키만 keybd_event 화음으로 보낸다(다른 SendKeys 줄은 그대로). 기본 Shift+Alt+C · 설정이 다르면 VK를 맞춘다.
+    Send-Chord $tgt @(0x10, 0x12, 0x43) # Shift · Alt · C — 대상 창이 앞에 있을 때만 누른다
     $popup = Find-Window @("Nexa Clip*[$Profile]*", "Nexa Clip*") 5
     $tPop = ((Get-Date) - $tPop0).TotalSeconds
     $metrics.popup_show_sec = [math]::Round($tPop, 2)
     Mark "S3 팝업(Shift+Alt+C)" ($null -ne $popup) ("창 '{0}' · {1:N2}s · 직전 포그라운드 '{2}'" -f $popup.Item2, $tPop, $metrics.fg_before_hotkey)
     if ($popup) {
         Start-Sleep -Milliseconds 800
-        Send-To $popup.Item1 "{ENTER}"
+        Write-Host ("  진단(팝업 포커스): {0}" -f [W32]::FocusInfo($popup.Item1)); $metrics.popup_focus = [W32]::FocusInfo($popup.Item1)
+        # ★ 승격 셸의 SendKeys Enter는 winit 팝업에 안 닿는다(12-13 · 7/8 S4) → keybd_event로(VK_RETURN).
+        Send-Chord $popup.Item1 @(0x0D)
         Start-Sleep -Milliseconds 300
         $metrics.fg_after_enter = [W32]::FgTitle()
     }
