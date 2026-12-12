@@ -774,6 +774,38 @@ fn publish_remote(reps: Vec<RawRep>) {
     }
 }
 
+/// 전파 작업 한 건 — UI 스레드가 꾸려 전파 워커에 넘긴다(T-100).
+struct OutJob {
+    reps: Vec<RawRep>,
+    /// 방금 원격에서 받아 게시한 항목의 지문과 시각 — 그 에코는 보내지 않는다.
+    skip: Option<(u64, std::time::Instant)>,
+    /// 파일 경로 전파 상한(`None` = 파일 항목을 보내지 않는다).
+    files_max: Option<usize>,
+}
+
+impl OutJob {
+    /// 워커 스레드에서 — 페이로드 생성(DIB→PNG 인코드 등) → 에코 확인 → 전파.
+    fn run(self) {
+        let Some(payload) = crate::syncitem::from_reps_limited(&self.reps, self.files_max) else {
+            return;
+        };
+        drop(self.reps); // 페이로드를 만들었으면 표현 한 벌은 바로 놓는다.
+        let h = crate::syncitem::hash(&payload);
+        if let Some((sh, t)) = self.skip {
+            if sh == h && t.elapsed() < std::time::Duration::from_secs(10) {
+                return; // 원격 항목의 에코 — 되돌려 보내지 않는다.
+            }
+        }
+        let n = crate::sync_cmd::broadcast(payload);
+        if n > 0 {
+            println!("동기화: 항목 전파 → 기기 {n}대");
+        }
+    }
+}
+
+/// 전파 대기 칸 — 워커 하나 · 최신 한 건(T-100).
+static OUT_SLOT: crate::outq::LatestSlot<OutJob> = crate::outq::LatestSlot::new();
+
 impl Shell {
     /// ★ 종료 마감(한 번만) — 설정 강제 수거 + `sec.clear_on_quit`. 정상 종료는 루프가 끝난 뒤, OS 세션 종료
     ///   (T-75)는 `WM_ENDSESSION` 처리 중에 부른다 — 어느 쪽이 먼저든 두 번째는 아무 일도 하지 않는다.
@@ -2046,23 +2078,33 @@ impl Shell {
                 .unwrap_or(1000)
                 .max(1)
         });
-        let _ = std::thread::Builder::new()
+        // ★ 워커는 **동시에 하나** · 기다리는 작업은 **최신 하나**(T-100 · DR-41 · `outq.rs`). 워커가 도는 중이면
+        //   칸에 두기만 한다 — 캡처 폭주에도 스레드·표현 사본이 건수만큼 늘지 않고, 옛 항목이 새 항목 뒤에
+        //   전파되는 순서 역전도 없다.
+        let job = OutJob {
+            reps,
+            skip,
+            files_max,
+        };
+        if !OUT_SLOT.offer(job) {
+            return;
+        }
+        let spawned = std::thread::Builder::new()
             .name("nclip-sync-out".into())
-            .spawn(move || {
-                let Some(payload) = crate::syncitem::from_reps_limited(&reps, files_max) else {
-                    return;
-                };
-                let h = crate::syncitem::hash(&payload);
-                if let Some((sh, t)) = skip {
-                    if sh == h && t.elapsed() < std::time::Duration::from_secs(10) {
-                        return; // 원격 항목의 에코 — 되돌려 보내지 않는다.
+            .spawn(|| {
+                let _guard = crate::outq::WorkerGuard(&OUT_SLOT);
+                while let Some(job) = OUT_SLOT.take() {
+                    let replaced = OUT_SLOT.take_replaced();
+                    if replaced > 0 {
+                        println!("동기화: 전파 대기 {replaced}건 생략 — 더 새 항목으로 덮음");
                     }
-                }
-                let n = crate::sync_cmd::broadcast(payload);
-                if n > 0 {
-                    println!("동기화: 항목 전파 → 기기 {n}대");
+                    job.run();
                 }
             });
+        if let Err(e) = spawned {
+            OUT_SLOT.release();
+            eprintln!("동기화: 전파 스레드 생성 실패({e}) — 이 PC 이력에는 들어갔습니다");
+        }
     }
 
     /// ★ 이 캡처와 **같은 내용**의 수신(⇄) 항목이 이력에 있는가 → 보낸 기기 이름(10-10).
