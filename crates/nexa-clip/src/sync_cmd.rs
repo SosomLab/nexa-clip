@@ -319,9 +319,11 @@ static LAST_SENT: std::sync::Mutex<Option<(u64, std::time::Instant)>> = std::syn
 const PEER_PING: Duration = Duration::from_secs(15);
 const PEER_DEAD: Duration = Duration::from_secs(45);
 
-/// 세션 스레드에 미는 명령(09-05) — 항목 페이로드(밀리면 최신 하나만) · ★ 이름 재소개(Hello 재전송).
+/// 세션 스레드에 미는 명령(09-05) — ★ 이름 재소개(Hello 재전송) · 승인 목록 · 파일 프레임.
+///   ★ 항목 페이로드는 여기 싣지 않는다(T-96 · 12-13) — [`PeerTx::item`] 한 칸에 둔다. 채널에 실으면
+///   세션 스레드가 송신에 막혀 있는 동안(TCP 쓰기 · UDP 역압 ≤30초) 서로 다른 캡처의 페이로드(≤32MB)가
+///   **상한 없이** 줄을 섰다 — 어차피 꺼낼 때 최신 하나만 보내던 것이라 처음부터 한 칸이면 된다.
 pub(crate) enum PeerCmd {
-    Item(std::sync::Arc<Vec<u8>>),
     Hello,
     /// ★ 승인 목록 재알림(10-15 · T-80) — 승인된 상대에게만 실제로 나간다(세션 스레드가 판정).
     Peers,
@@ -330,7 +332,17 @@ pub(crate) enum PeerCmd {
 }
 
 /// ★ 피어별 송신 채널(09-04) — 세션 스레드가 등록·해제, `broadcast`/`announce_name`이 밀어 넣는다.
-type PeerTx = std::sync::mpsc::Sender<PeerCmd>;
+pub(crate) struct PeerTx {
+    cmd: std::sync::mpsc::Sender<PeerCmd>,
+    /// 보낼 항목 — **최신 한 칸**(DR-41 · 마지막이 곧 현재). 세션 스레드가 루프마다 꺼낸다.
+    item: std::sync::Arc<crate::outq::Latest<std::sync::Arc<Vec<u8>>>>,
+}
+
+impl PeerTx {
+    fn send(&self, cmd: PeerCmd) -> Result<(), std::sync::mpsc::SendError<PeerCmd>> {
+        self.cmd.send(cmd)
+    }
+}
 static PEER_TX: std::sync::Mutex<Vec<(String, PeerTx)>> = std::sync::Mutex::new(Vec::new());
 static ITEM_SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
 
@@ -360,7 +372,7 @@ pub(crate) fn broadcast(payload: Vec<u8>) -> usize {
     };
     g.iter()
         .filter(|(hex, _)| crate::devices::is_approved(hex) && crate::devices::is_online(hex))
-        .filter(|(_, tx)| tx.send(PeerCmd::Item(arc.clone())).is_ok())
+        .inspect(|(_, tx)| tx.item.put(arc.clone()))
         .count()
 }
 
@@ -453,9 +465,16 @@ pub(crate) fn run_peer(
     }
     // ★ 송신 채널 등록(09-04) — 셸의 broadcast가 여기로 항목을 민다.
     let (tx, rx) = std::sync::mpsc::channel::<PeerCmd>();
+    let item_slot = std::sync::Arc::new(crate::outq::Latest::new());
     if let Ok(mut g) = PEER_TX.lock() {
         g.retain(|(h, _)| h != &hex);
-        g.push((hex.clone(), tx));
+        g.push((
+            hex.clone(),
+            PeerTx {
+                cmd: tx,
+                item: item_slot.clone(),
+            },
+        ));
     }
     s.set_recv_timeout(Some(Duration::from_millis(250)));
     let devices_path = dir.join("devices.txt");
@@ -655,19 +674,13 @@ pub(crate) fn run_peer(
         }
         // ★ 송신 — 셸이 민 항목을 조각내 보낸다(승인 판정은 broadcast가 이미 했다).
         // ★ 송신 합치기(09-04) — 밀린 항목은 **가장 최신 하나만** 보낸다(클립보드 의미: 마지막이 곧 현재).
-        let mut latest = None;
-        let mut skipped = 0usize;
+        //   T-96: 항목은 채널이 아니라 한 칸(`PeerTx::item`)에서 꺼낸다 — 밀려도 한 벌만 쥔다.
+        let (latest, skipped) = item_slot.take();
         let mut reintroduce = false;
         let mut repeers = false;
         let mut files = Vec::new();
         while let Ok(cmd) = rx.try_recv() {
             match cmd {
-                PeerCmd::Item(payload) => {
-                    if latest.is_some() {
-                        skipped += 1;
-                    }
-                    latest = Some(payload);
-                }
                 PeerCmd::Hello => reintroduce = true,
                 PeerCmd::Peers => repeers = true,
                 PeerCmd::File(m) => files.push(m),

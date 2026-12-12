@@ -84,6 +84,34 @@ impl<J> LatestSlot<J> {
     }
 }
 
+/// **최신 한 칸** — 넣으면 덮어쓰고, 꺼내면 비운다(T-96 · 피어별 보낼 항목). 워커 표지가 없는
+/// [`LatestSlot`]의 절반 — 꺼내는 쪽(세션 스레드)이 이미 따로 돌고 있을 때 쓴다.
+pub(crate) struct Latest<T> {
+    cell: Mutex<(Option<T>, u64)>,
+}
+
+impl<T> Latest<T> {
+    pub(crate) const fn new() -> Self {
+        Self {
+            cell: Mutex::new((None, 0)),
+        }
+    }
+
+    /// 칸에 둔다 — 아직 안 꺼낸 것이 있으면 덮어쓴다(버린 개수는 센다).
+    pub(crate) fn put(&self, v: T) {
+        let mut c = self.cell.lock().unwrap_or_else(PoisonError::into_inner);
+        if c.0.replace(v).is_some() {
+            c.1 += 1;
+        }
+    }
+
+    /// 칸의 값과 그 사이 덮어써 버린 개수를 함께 꺼낸다(둘 다 비운다).
+    pub(crate) fn take(&self) -> (Option<T>, u64) {
+        let mut c = self.cell.lock().unwrap_or_else(PoisonError::into_inner);
+        (c.0.take(), std::mem::take(&mut c.1))
+    }
+}
+
 /// 워커 몸통을 감싸는 가드 — 패닉으로 빠져나가도 워커 표지를 내려 전파가 영영 멎지 않게 한다.
 pub(crate) struct WorkerGuard<'a, J>(pub(crate) &'a LatestSlot<J>);
 
@@ -102,6 +130,19 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
+
+    #[test]
+    fn latest_keeps_only_the_newest_and_counts_the_overwritten() {
+        let l = Latest::new();
+        assert_eq!(l.take(), (None, 0));
+        l.put(1);
+        l.put(2);
+        l.put(3);
+        assert_eq!(l.take(), (Some(3), 2));
+        assert_eq!(l.take(), (None, 0));
+        l.put(4);
+        assert_eq!(l.take(), (Some(4), 0));
+    }
 
     #[test]
     fn first_offer_asks_for_a_worker_and_later_ones_do_not() {
