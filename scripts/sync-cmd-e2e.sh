@@ -9,6 +9,8 @@
 #     더해 LAN 직결을 끄고 **릴레이 서버 경유**로만 붙인다(T-96 2/3·3/3 송신 역압·수신 상한 경로) —
 #     시험 데이터(난수 핸들 · 봉인된 조각 ≈ 큰 항목 크기)가 그 서버를 지나간다. 큰 항목 기본 8MB · 대기 길게(≈80초).
 # 시나리오: ① 단건 ② 폭주 30건(최신 한 건 보장 · T-100/T-96) ③ 큰 항목 3MB(조각 조립)
+#   ④ 큰 폭주(LAN 모드만 · 1MB 12건 연속) — 전파 워커가 한 건을 처리하는 동안 다음 것이 밀려, 셸 대기 칸
+#     (T-100 `LatestSlot`)의 덮어쓰기("전파 대기 n건 생략")가 실제로 일어나는지 본다. 판정 = 마지막 것 도착 · 생략 수는 참고.
 # 쓰는 법: scripts/sync-cmd-e2e.sh [실행 파일(기본 target/debug/nexa-clip)]
 #   먼저 `cargo build -p nexa-clip`. 시작 전에 두 프로필 폴더를 비운다(격리 프로필만).
 #   진행 = 단계마다 한 줄(`[n/5] …`) · 원 로그 = 끝에 찍는 폴더의 a.log · b.log(실패 때만 열면 된다).
@@ -81,14 +83,20 @@ printf 'v2 %s 0 0 - A e2e-a\n' "$HA" >"$XB/devices.txt"
 # ── 3/5 본 실행: B(받는 쪽) 먼저 · A(보내는 쪽)가 15초 뒤부터 넣는다 ──────────────
 BURST=30
 # 대기(10초 단위 반복 수) — 세션 성립 전 · 큰 항목 뒤 · B 전체. 릴레이는 접속·랑데부와 서버 속도 한도(기본 1MiB/s)만큼 길게.
-if [ "$MODE" = relay ]; then W_CONN=3; W_BIG=3; W_B=9; LIM_A=130; LIM_B=150; EST=85
-else W_CONN=1; W_BIG=0; W_B=3; LIM_A=60; LIM_B=60; EST=40; fi
+# NBIG = ④ 큰 폭주 건수(릴레이는 서버 속도 한도 때문에 0 = 생략 · env SYNC_E2E_NBIG로 바꿈).
+if [ "$MODE" = relay ]; then W_CONN=3; W_BIG=3; W_B=9; LIM_A=130; LIM_B=150; EST=85; NBIG="${SYNC_E2E_NBIG:-0}"
+else W_CONN=1; W_BIG=0; W_B=5; LIM_A=90; LIM_B=90; EST=60; NBIG="${SYNC_E2E_NBIG:-12}"; fi
 A_CMDS=()
 for _ in $(seq "$W_CONN"); do A_CMDS+=("shell.sleep:10000"); done   # 세션 성립 대기(LAN 비콘 5초 주기 · 릴레이 랑데부)
 A_CMDS+=("shell.sleep:5000" "clip.push:E2E-single" "shell.sleep:2000")   # ① 단건
 for i in $(seq -w "$BURST"); do A_CMDS+=("clip.push:E2E-burst-$i"); done   # ② 폭주(16ms 틱마다 하나)
 A_CMDS+=("shell.sleep:4000" "clip.pushn:$BIG")                              # ③ 큰 항목
 for _ in $(seq "$W_BIG"); do A_CMDS+=("shell.sleep:10000"); done
+if [ "$NBIG" -gt 0 ]; then                                                  # ④ 큰 폭주(크기가 달라 내용도 다르다)
+  A_CMDS+=("shell.sleep:3000")
+  for i in $(seq "$NBIG"); do A_CMDS+=("clip.pushn:$((1000000+i))"); done
+  A_CMDS+=("shell.sleep:8000")
+fi
 A_CMDS+=("shell.sleep:6000" "shell.quit")
 B_CMDS=()
 for _ in $(seq "$W_B"); do B_CMDS+=("shell.sleep:10000"); done
@@ -132,7 +140,7 @@ LAST_B=$(grep -o '이력: New — "E2E-burst-[0-9]*' "$D/b.log" 2>/dev/null | ta
 # ②′ 회계(참고) — 보낸 줄 + 셸 생략 + 세션 건너뜀 = 넣은 수(단건 1 + 폭주 + 큰 항목 1)
 TX_A=$(cnt a.log '동기화: → e2e-b'); SK1=$(sum_re a.log '전파 대기 [0-9]\+건 생략'); SK2=$(sum_re a.log '밀린 [0-9]\+개 건너뜀')
 RX_ALL=$(cnt b.log '동기화: ← e2e-a 항목 수신')
-TOTAL=$((BURST+2))
+TOTAL=$((BURST+2+NBIG))
 [ $((TX_A+SK1+SK2)) -eq "$TOTAL" ] && [ "$RX_ALL" -eq "$TX_A" ] \
   && ok "②′ 회계 일치 — 보냄 $TX_A + 셸 생략 $SK1 + 세션 건너뜀 $SK2 = $TOTAL · B 수신 $RX_ALL" \
   || warn "②′ 회계 불일치(참고) — 보냄 $TX_A + 셸 생략 $SK1 + 세션 건너뜀 $SK2 ≠ $TOTAL 또는 B 수신 $RX_ALL ≠ 보냄"
@@ -144,6 +152,14 @@ TOTAL=$((BURST+2))
 TS_TX=$(grep -m1 -B0 -A40 "기동 명령: clip.pushn:" "$D/a.log" | grep -m1 -o '^\[[0-9:.]*\] 이력' | grep -o '[0-9:]\{8\}')
 TS_RX=$(grep -m1 "항목 수신 — text ${BIG}자" "$D/b.log" | grep -o '^\[[0-9:]*' | grep -o '[0-9:]\{8\}')
 echo "  · 큰 항목 시각: A 등재 ${TS_TX:-?} → B 수신 ${TS_RX:-?} · A 송신 줄: $(grep -- "동기화: → e2e-b" "$D/a.log" | tail -1 | sed 's/^.*동기화: //')"
+# ④ 큰 폭주 — 마지막 것은 반드시 도착 · 셸 대기 칸 덮어쓰기(T-100) 관찰 여부는 참고
+if [ "$NBIG" -gt 0 ]; then
+  LAST4=$((1000000+NBIG))
+  RX4=$(grep -c '항목 수신 — text 10000[0-9][0-9]자' "$D/b.log" 2>/dev/null || true)
+  [ "$(cnt b.log "항목 수신 — text ${LAST4}자")" -eq 1 ] && [ "$RX4" -le "$NBIG" ] \
+    && ok "④ 큰 폭주 1MB×${NBIG} → B 수신 ${RX4}건 · 마지막(${LAST4}자) 도착 · 셸 대기 칸 생략 ${SK1}건(T-100 덮어쓰기 $([ "$SK1" -gt 0 ] && echo 관찰 || echo 미관찰))" \
+    || bad "④ 큰 폭주: 마지막(${LAST4}자) 수신 $(cnt b.log "항목 수신 — text ${LAST4}자")건 · B 수신 ${RX4}건 · 셸 생략 ${SK1} · 예산 초과 $(cnt b.log '수신 예산 초과')"
+fi
 # ⓓ 되돌려 보내기 없음 — B는 받은 것을 A로 전파하지 않는다(B 송신 0 · A 수신 0)
 [ "$(cnt b.log '동기화: → e2e-a')" -eq 0 ] && [ "$(cnt a.log '동기화: ← e2e-b 항목 수신')" -eq 0 ] \
   && ok "ⓓ 에코 없음(B→A 송신 0)" || bad "ⓓ 에코: B→A 송신 $(cnt b.log '동기화: → e2e-a') · A 수신 $(cnt a.log '동기화: ← e2e-b 항목 수신')"
