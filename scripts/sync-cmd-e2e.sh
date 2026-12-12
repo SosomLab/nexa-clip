@@ -5,6 +5,9 @@
 #   ★ 실제 클립보드 · 사용자 창 · 설치본 접촉 0 — 두 인스턴스 모두 env `NEXA_CLIP_TEST_ISOLATE=1`
 #     (감시 스냅숏 버림 · 수신 게시 생략)로 뜨고, 팝업도 열지 않는다. 보이는 것 = 트레이 아이콘 둘(≈40초).
 #   핸들·페어링 암호는 실행마다 새 난수라 LAN의 다른 기기(설치본 포함)와 만나지 않는다.
+#   ★ 릴레이 모드(env `SYNC_E2E_RELAY=<서버>` · 예 beepd.sosomlab.com): 두 인스턴스에 `NEXA_CLIP_TEST_NO_LAN=1`을
+#     더해 LAN 직결을 끄고 **릴레이 서버 경유**로만 붙인다(T-96 2/3·3/3 송신 역압·수신 상한 경로) —
+#     시험 데이터(난수 핸들 · 봉인된 조각 ≈ 큰 항목 크기)가 그 서버를 지나간다. 큰 항목 기본 8MB · 대기 길게(≈80초).
 # 시나리오: ① 단건 ② 폭주 30건(최신 한 건 보장 · T-100/T-96) ③ 큰 항목 3MB(조각 조립)
 # 쓰는 법: scripts/sync-cmd-e2e.sh [실행 파일(기본 target/debug/nexa-clip)]
 #   먼저 `cargo build -p nexa-clip`. 시작 전에 두 프로필 폴더를 비운다(격리 프로필만).
@@ -25,6 +28,9 @@ TMP_BASE="${TMPDIR:-/tmp}"
 case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) TMP_BASE="$(cygpath -m "${TMPDIR:-${TEMP:-/tmp}}")";; esac
 D="$(mktemp -d "$TMP_BASE/nclip-sync-e2e.XXXXXX")"
 T0=$(date +%s)
+RELAY="${SYNC_E2E_RELAY:-}"
+if [ -n "$RELAY" ]; then MODE=relay; VIA=relay; NO_LAN=1; RELAY_CFG="$RELAY"; BIG="${SYNC_E2E_BIG:-8000000}"
+else MODE=lan; VIA=LAN; NO_LAN=; RELAY_CFG=none; BIG="${SYNC_E2E_BIG:-3000000}"; fi
 
 PASS=0; FAIL=0; WARN=0
 ok(){ PASS=$((PASS+1)); echo "  ✓ $1"; }
@@ -37,7 +43,7 @@ sum_re(){ grep -o -- "$2" "$D/$1" 2>/dev/null | grep -o '[0-9]\+' | awk '{s+=$1}
 
 # 인스턴스 하나를 띄우고 끝날 때까지 기다린다 — run <프로필> <로그> <상한 초> <명령…> · 배경 PID는 RUN_PID.
 launch(){ # launch <프로필> <로그> <명령 쉼표 묶음>
-  NEXA_CLIP_TEST_ISOLATE=1 NEXA_CLIP_DIAG=1 NEXA_CLIP_STARTUP_CMD="$3" \
+  NEXA_CLIP_TEST_ISOLATE=1 NEXA_CLIP_TEST_NO_LAN="$NO_LAN" NEXA_CLIP_DIAG=1 NEXA_CLIP_STARTUP_CMD="$3" \
     "$BIN" --profile "$1" tray >"$D/$2" 2>&1 &
   RUN_PID=$!
 }
@@ -48,14 +54,14 @@ waitpid(){ # waitpid <PID> <상한 초> <이름> — 넘으면 TIMEOUT으로 적
 }
 
 # ── 1/5 준비: 프로필 비우기 · 설정 미리 쓰기 ─────────────────────────────────
-step 1 "준비 — 격리 프로필 2개 · settings.cfg"
+step 1 "준비 — 격리 프로필 2개 · settings.cfg · 모드 $MODE(sync.relay=$RELAY_CFG)"
 case "$XA" in */data/profiles/sync-e2e-a) rm -rf "$XA";; esac
 case "$XB" in */data/profiles/sync-e2e-b) rm -rf "$XB";; esac
 mkdir -p "$XA" "$XB"
 HANDLE="e2e-$RANDOM$RANDOM"; PASSPH="pw-$RANDOM$RANDOM$RANDOM"
 for p in a b; do
-  printf '_schema=1\nsync.enabled=on\nsync.relay=none\nsync.handle=%s\nsync.passphrase=%s\nsync.device_name=e2e-%s\n' \
-    "$HANDLE" "$PASSPH" "$p" >"$BASE/sync-e2e-$p/settings.cfg"
+  printf '_schema=1\nsync.enabled=on\nsync.relay=%s\nsync.handle=%s\nsync.passphrase=%s\nsync.device_name=e2e-%s\n' \
+    "$RELAY_CFG" "$HANDLE" "$PASSPH" "$p" >"$BASE/sync-e2e-$p/settings.cfg"
 done
 
 # ── 2/5 신원 생성: 한 번 띄웠다 끝내 identity.key를 만들고 서로 승인(devices.txt) ──
@@ -73,20 +79,28 @@ printf 'v2 %s 0 0 - A e2e-b\n' "$HB" >"$XA/devices.txt"
 printf 'v2 %s 0 0 - A e2e-a\n' "$HA" >"$XB/devices.txt"
 
 # ── 3/5 본 실행: B(받는 쪽) 먼저 · A(보내는 쪽)가 15초 뒤부터 넣는다 ──────────────
-BURST=30; BIG=3000000
-A_CMDS=("shell.sleep:10000" "shell.sleep:5000"            # 비콘 5초 주기 — 세션 성립 대기
-        "clip.push:E2E-single" "shell.sleep:2000")          # ① 단건
+BURST=30
+# 대기(10초 단위 반복 수) — 세션 성립 전 · 큰 항목 뒤 · B 전체. 릴레이는 접속·랑데부와 서버 속도 한도(기본 1MiB/s)만큼 길게.
+if [ "$MODE" = relay ]; then W_CONN=3; W_BIG=3; W_B=9; LIM_A=130; LIM_B=150; EST=85
+else W_CONN=1; W_BIG=0; W_B=3; LIM_A=60; LIM_B=60; EST=40; fi
+A_CMDS=()
+for _ in $(seq "$W_CONN"); do A_CMDS+=("shell.sleep:10000"); done   # 세션 성립 대기(LAN 비콘 5초 주기 · 릴레이 랑데부)
+A_CMDS+=("shell.sleep:5000" "clip.push:E2E-single" "shell.sleep:2000")   # ① 단건
 for i in $(seq -w "$BURST"); do A_CMDS+=("clip.push:E2E-burst-$i"); done   # ② 폭주(16ms 틱마다 하나)
-A_CMDS+=("shell.sleep:4000" "clip.pushn:$BIG" "shell.sleep:6000" "shell.quit")   # ③ 큰 항목
-B_CMDS=("shell.sleep:10000" "shell.sleep:10000" "shell.sleep:10000" "shell.sleep:5000" "shell.quit")
-step 3 "본 실행 — B 기동 → A 기동(단건 · 폭주 ${BURST}건 · 큰 항목 $((BIG/1000000))MB) · 예상 ≈40초"
+A_CMDS+=("shell.sleep:4000" "clip.pushn:$BIG")                              # ③ 큰 항목
+for _ in $(seq "$W_BIG"); do A_CMDS+=("shell.sleep:10000"); done
+A_CMDS+=("shell.sleep:6000" "shell.quit")
+B_CMDS=()
+for _ in $(seq "$W_B"); do B_CMDS+=("shell.sleep:10000"); done
+B_CMDS+=("shell.sleep:5000" "shell.quit")
+step 3 "본 실행 — B 기동 → A 기동(단건 · 폭주 ${BURST}건 · 큰 항목 $((BIG/1000000))MB) · 예상 ≈${EST}초"
 launch "$PB" b.log "$(IFS=,; echo "${B_CMDS[*]}")"; PID_B=$RUN_PID
 sleep 1
 launch "$PA" a.log "$(IFS=,; echo "${A_CMDS[*]}")"; PID_A=$RUN_PID
 echo "  프로세스: A pid $PID_A · B pid $PID_B · 로그 $D"
-waitpid "$PID_A" 60 "A"; RC_A=$?
+waitpid "$PID_A" "$LIM_A" "A"; RC_A=$?
 step 4 "A 종료(exit $RC_A) — B 마감 대기"
-waitpid "$PID_B" 60 "B"; RC_B=$?
+waitpid "$PID_B" "$LIM_B" "B"; RC_B=$?
 
 # ── 5/5 판정 ───────────────────────────────────────────────────────────────
 step 5 "판정"
@@ -94,12 +108,14 @@ step 5 "판정"
 PUB=$(( $(cnt a.log '동기화: 클립보드 게시 —') + $(cnt b.log '동기화: 클립보드 게시 —') ))
 [ "$(cnt a.log '시험 격리: 켜짐')" -eq 1 ] && [ "$(cnt b.log '시험 격리: 켜짐')" -eq 1 ] && [ "$PUB" -eq 0 ] \
   && ok "ⓐ 시험 격리 켜짐(A·B) · 실제 클립보드 게시 0" || bad "ⓐ 격리 줄 A $(cnt a.log '시험 격리: 켜짐')·B $(cnt b.log '시험 격리: 켜짐') · 게시 $PUB"
-# ⓑ 세션 — 양쪽에 LAN 연결 줄, A에서는 첫 push보다 먼저
-LC=$(line a.log '★ 기기 연결(LAN)'); LP=$(line a.log '기동 명령: clip.push:E2E-single')
-if [ -n "$LC" ] && [ -n "$LP" ] && [ "$LC" -lt "$LP" ] && [ "$(cnt b.log '★ 기기 연결(LAN)')" -ge 1 ]; then
-  ok "ⓑ LAN 세션 성립(A 줄 $LC < 첫 push 줄 $LP · B 연결 $(cnt b.log '★ 기기 연결(LAN)'))"
+# ⓑ 세션 — 양쪽에 그 경로($VIA)의 연결 줄, A에서는 첫 push보다 먼저 · 다른 경로의 연결은 0
+[ "$MODE" = relay ] && OTHER='★ 기기 연결(LAN)' || OTHER='★ 기기 연결(relay)'
+LC=$(line a.log "★ 기기 연결($VIA)"); LP=$(line a.log '기동 명령: clip.push:E2E-single')
+NOTHER=$(( $(cnt a.log "$OTHER") + $(cnt b.log "$OTHER") ))
+if [ -n "$LC" ] && [ -n "$LP" ] && [ "$LC" -lt "$LP" ] && [ "$(cnt b.log "★ 기기 연결($VIA)")" -ge 1 ] && [ "$NOTHER" -eq 0 ]; then
+  ok "ⓑ $VIA 세션 성립(A 줄 $LC < 첫 push 줄 $LP · B 연결 $(cnt b.log "★ 기기 연결($VIA)") · 다른 경로 0)"
 else
-  bad "ⓑ LAN 세션 미성립 또는 늦음(A 연결 줄 '${LC:-없음}' · 첫 push 줄 '${LP:-없음}' · B 연결 $(cnt b.log '★ 기기 연결(LAN)') · 비콘 수신 A $(cnt a.log '비콘 수신')/B $(cnt b.log '비콘 수신'))"
+  bad "ⓑ $VIA 세션 미성립 또는 늦음(A 연결 줄 '${LC:-없음}' · 첫 push 줄 '${LP:-없음}' · B 연결 $(cnt b.log "★ 기기 연결($VIA)") · 다른 경로 연결 $NOTHER · 비콘 수신 A $(cnt a.log '비콘 수신')/B $(cnt b.log '비콘 수신') · LAN 끔 줄 A $(cnt a.log '시험: LAN 직결 끔')/B $(cnt b.log '시험: LAN 직결 끔'))"
 fi
 # ⓒ 승인 — 승인 전 버림 0
 [ "$(cnt b.log '승인 전이라 버림')" -eq 0 ] && ok "ⓒ 승인 게이트 통과(버림 0)" || bad "ⓒ 승인 전 버림 $(cnt b.log '승인 전이라 버림')건 — devices.txt 사전 승인이 먹지 않음"
@@ -124,6 +140,10 @@ TOTAL=$((BURST+2))
 [ "$(cnt b.log "항목 수신 — text ${BIG}자")" -eq 1 ] && [ "$(cnt b.log '수신 예산 초과')" -eq 0 ] \
   && ok "③ 큰 항목 $((BIG/1000000))MB 수신(text ${BIG}자 · 예산 초과 0)" \
   || bad "③ 큰 항목: 'text ${BIG}자' 수신 $(cnt b.log "항목 수신 — text ${BIG}자")건 · 예산 초과 $(cnt b.log '수신 예산 초과') · A 보냄 줄: $(grep -- '동기화: → e2e-b' "$D/a.log" | tail -1)"
+# ③′ 참고 — 큰 항목이 A의 push에서 B의 수신까지 걸린 시간(로그 시각 · NEXA_CLIP_DIAG 시각 접두)
+TS_TX=$(grep -m1 -B0 -A40 "기동 명령: clip.pushn:" "$D/a.log" | grep -m1 -o '^\[[0-9:]*\] 이력' | grep -o '[0-9:]\{8\}')
+TS_RX=$(grep -m1 "항목 수신 — text ${BIG}자" "$D/b.log" | grep -o '^\[[0-9:]*' | grep -o '[0-9:]\{8\}')
+echo "  · 큰 항목 시각: A 등재 ${TS_TX:-?} → B 수신 ${TS_RX:-?} · A 송신 줄: $(grep -- "동기화: → e2e-b" "$D/a.log" | tail -1 | sed 's/^.*동기화: //')"
 # ⓓ 되돌려 보내기 없음 — B는 받은 것을 A로 전파하지 않는다(B 송신 0 · A 수신 0)
 [ "$(cnt b.log '동기화: → e2e-a')" -eq 0 ] && [ "$(cnt a.log '동기화: ← e2e-b 항목 수신')" -eq 0 ] \
   && ok "ⓓ 에코 없음(B→A 송신 0)" || bad "ⓓ 에코: B→A 송신 $(cnt b.log '동기화: → e2e-a') · A 수신 $(cnt a.log '동기화: ← e2e-b 항목 수신')"
@@ -135,9 +155,10 @@ NPANIC=$(( $(cnt a.log 'panicked at') + $(cnt b.log 'panicked at') ))
   && ok "ⓔ exit 0/0 · 기동 명령 A ${NA}/${#A_CMDS[@]} · B ${NB}/${#B_CMDS[@]} · 모르는 명령 0 · 패닉 0" \
   || bad "ⓔ exit A=$RC_A B=$RC_B · 기동 명령 A $NA/${#A_CMDS[@]} · B $NB/${#B_CMDS[@]} · 모르는 명령 $NUNK · 패닉 $NPANIC"
 
+echo "모드: $MODE(경로 $VIA · sync.relay=$RELAY_CFG · 큰 항목 ${BIG}B)"
 echo "결과: 통과 $PASS · 실패 $FAIL · 경고 $WARN · 소요 $(( $(date +%s) - T0 ))s · 로그 = $D (a.log · b.log)"
 if [ "$FAIL" -ne 0 ]; then
-  echo "── A 동기화 줄(끝 12) ──"; grep -E '동기화|LAN 직결|시험 격리' "$D/a.log" | tail -12
-  echo "── B 동기화 줄(끝 12) ──"; grep -E '동기화|LAN 직결|시험 격리' "$D/b.log" | tail -12
+  echo "── A 동기화 줄(끝 12) ──"; grep -E '동기화|LAN 직결|시험' "$D/a.log" | tail -12
+  echo "── B 동기화 줄(끝 12) ──"; grep -E '동기화|LAN 직결|시험' "$D/b.log" | tail -12
 fi
 exit "$FAIL"

@@ -906,7 +906,13 @@ pub(crate) fn spawn_if_enabled(
     };
     crate::devices::load(&dir.join("devices.txt"));
     // ★ 같은 네트워크 직결(09-04) — 릴레이와 독립(서버 없이도 만난다).
-    crate::lan::spawn(&handle, &pass, id.clone(), proxy.clone(), dir.clone());
+    // ★ 시험(12-13 · T-96 릴레이 경로 실측) — `NEXA_CLIP_TEST_NO_LAN`이 있으면 LAN 직결을 띄우지 않는다:
+    //   같은 PC의 두 프로필은 LAN으로 먼저 붙어 릴레이 경로를 탈 수 없다(`scripts/sync-cmd-e2e.sh` 릴레이 모드).
+    if std::env::var_os("NEXA_CLIP_TEST_NO_LAN").is_some_and(|v| !v.is_empty()) {
+        println!("시험: LAN 직결 끔(NEXA_CLIP_TEST_NO_LAN) — 릴레이 경로만");
+    } else {
+        crate::lan::spawn(&handle, &pass, id.clone(), proxy.clone(), dir.clone());
+    }
     // ★ 릴레이 `off`(09-04 사용자 실기 절차) — 서버 없이 LAN만. 러너는 띄우지 않고 상태만 알린다.
     if relay_raw == "none" || relay_raw.starts_with("none:") {
         println!("동기화: 릴레이 None — 같은 네트워크 직결만");
