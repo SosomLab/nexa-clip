@@ -4,6 +4,7 @@
 
 | 브랜치 | 생성 | 병합 | 커밋 수 | 요약 |
 |---|---|---|---:|---|
+| `test/sync-e2e-bigburst-12-13` | 2026-12-13 | 2026-12-13 → main `--no-ff` 병합 `6ebbdd1`(개발 · 로컬 · **미push**) | 1 | `cf6e59e` sync-cmd-e2e 판정 ④ 큰 폭주(1MB×12 · LAN · `SYNC_E2E_NBIG`) · 협업 검증 11/0 ×2 · T-100 덮어쓰기 0 → 안전망으로 종결 |
 | `feat/test-no-lan-12-13` | 2026-12-13 | 2026-12-13 → main `--no-ff` 병합 `007b56b`(개발 · 로컬 · **미push**) | 2 | `7ba4a31` LAN 끄기 시험 스위치 `NEXA_CLIP_TEST_NO_LAN` · sync-cmd-e2e 릴레이 모드 · `dba1129` 시각 정규식(협업 지적) · 협업 검증 relay 10/0 ×2 |
 | `feat/test-isolate-12-13` | 2026-12-13 | 2026-12-13 → main `--no-ff` 병합 `feb8fcf`(개발 · rebase 뒤 협업 push) | 1 | `6822a28` 시험 격리 스위치 `NEXA_CLIP_TEST_ISOLATE`(감시·수신 게시·사전 캐시 게시 차단) · 기동 명령 `clip.pushn` · `scripts/sync-cmd-e2e.sh` 10판정 · 협업 검증 462/0/3 · check-3os ✓ · sync-cmd-e2e 10/0 ×2 |
 | `fix/sync-bounds-12-13` | 2026-12-13 | 2026-12-13 → main `--no-ff` 병합 `fb0eafb`(협업 · push `f010cc3..fb0eafb` · ci `48999157960` ✓) | 8 | `b5a057b` T-101 1차(협업) · `05afff8` T-100 · `0512387` T-96 1/3 · `5540e08` · `de5a031` T-96 2/3·3/3 · + 기록(협업) · Windows V2 462/0/3 |

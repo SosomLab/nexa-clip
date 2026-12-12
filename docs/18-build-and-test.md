@@ -611,6 +611,7 @@ scripts/settings-cmd-e2e.sh              # ★ 설정 창 기동 명령 자동 �
 scripts/popup-cmd-e2e.sh                 # ★ 팝업 선택 로직 자동 시험 6판정(11-16 · T-84 확장 · 셸 기동 명령 popup.*·clip.*·shell.* · --profile popup-e2e 격리 · 실제 클립보드·OS 입력 0 · 팝업 창은 1~2초 뜸) — 명령 표 = crates/nexa-clip/src/tray_cmd.rs startup_cmd 문서 주석
 scripts/sync-cmd-e2e.sh                  # ★ 동기화 비접촉 실측 10판정(12-13 · 격리 프로필 sync-e2e-a/b LAN 직결 · env NEXA_CLIP_TEST_ISOLATE = 실제 클립보드·수신 게시 0 · 단건·폭주 30건·3MB · ≈40초 · 트레이 아이콘 2개만) — 릴레이 경로는 대상 아님
 SYNC_E2E_RELAY=beepd.sosomlab.com scripts/sync-cmd-e2e.sh   # ★ 같은 시험을 릴레이 경유로(12-13 · 두 인스턴스 NEXA_CLIP_TEST_NO_LAN=1 · 큰 항목 8MB · ≈100초 · 공식 서버로 시험 트래픽 ≈8MB가 지나감 — 사용자 승인 후)
+#   ↳ LAN 모드 판정 ④ 큰 폭주(12-13 · 1MB×12 연속 → 마지막 도착 · 셸 대기 칸 생략 수 참고 · 건수 = env SYNC_E2E_NBIG · 릴레이 모드는 생략) — 11판정 ≈60초
 scripts/mac-grant-accessibility.sh       # 주입이 안 붙을 때: TCC 항목 리셋→재시작→토글 ON→검증(토글은 최초 서명에 고착 · 껐다 켜도 무효)
 
 # ── 배포 파이프라인 드라이런(태그 없이 · 초안 릴리스만) — 5타깃 빌드·게이트·매니페스트까지 그대로 돈다
