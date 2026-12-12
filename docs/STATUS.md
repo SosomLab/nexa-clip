@@ -4,6 +4,14 @@
 
 ---
 
+## 2026-12-13 2차 (windows) — Windows 시험 전 단계 통과(v0.2.14 상당 · 설치본 비접촉)
+
+**결과**: test 451/0/3 · fmt ✓ · check-3os ✓(rustc 1.100.1) · Release 2.53 MB · popup-cmd-e2e 8/0 · settings-cmd-e2e 9/0 · endsession ✓ · 콜드 스타트 56~156 ms · 유휴 WS 9.7~11.1 MB.
+**보류**: `win-e2e.ps1`(실제 클립보드·전역 단축키) · P2-28 눈 판정 = 설치본 종료/교체 사용자 결정 대기.
+**상세**: [journal 12-13 2차](journal/2026-12-13.md).
+
+---
+
 ## 2026-12-13 1차 (windows) — 세션 재편 · 저장소 최신화 · 착수 후보·외부 상태 점검
 
 **상태**: clip `90b5df0` → `f010cc3`(126 ff) · nexa-ui `6d7d7f5`(+14 · 빌드 미확인) · nexa-dir3 +58 · nexa-beep +158 · 시험 실행 없음.
