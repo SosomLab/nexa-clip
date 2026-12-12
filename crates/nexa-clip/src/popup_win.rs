@@ -458,8 +458,9 @@ impl Popup {
         };
         let sel = self.rows.get(self.sel);
         let mut out = format!(
-            "open={}\nview={}\nrows={}\nsel={}\nsel_id={}\nsel_hist={}\nsel_label={}\nscroll={}\nmax_scroll={}\nnav_moved={}\nquery={}\n",
+            "open={}\nfocused={}\nview={}\nrows={}\nsel={}\nsel_id={}\nsel_hist={}\nsel_label={}\nscroll={}\nmax_scroll={}\nnav_moved={}\nquery={}\n",
             self.is_open(),
+            self.window.as_ref().is_some_and(|w| w.has_focus()),
             self.view.code(),
             self.rows.len(),
             self.sel,
@@ -953,6 +954,9 @@ impl Popup {
                 .with_resizable(true)
                 .with_min_inner_size(LogicalSize::new(260.0, 200.0))
                 .with_window_level(WindowLevel::AlwaysOnTop)
+                // ★ 숨긴 채 만든다(12-12 사용자 — Windows에서 팝업 앞에 빈 창이 떴다 사라짐) — 투명도 적용 ·
+                //   첫 그리기를 끝낸 뒤에 보인다(아래). 보이는 창에 레이어드 알파를 거는 순간 내용이 비던 구간 제거.
+                .with_visible(false)
                 .with_inner_size(LogicalSize::new(POPUP_W, POPUP_H)),
         ));
         // ★ 마지막 크기 복원(논리 px · 09-02 · 09-04 배율 독립) — 기본 크기보다 우선.
@@ -990,8 +994,15 @@ impl Popup {
             Err(e) => eprintln!("softbuffer context 실패: {e}"),
         }
         win.set_ime_allowed(true); // 한글 조합 이벤트(Ime::Preedit)를 받는다
+        self.window = Some(win.clone());
+        // ★ 첫 프레임을 그린 뒤에 보인다(12-12) — 숨긴 창에 그린 내용이 남는 백엔드(macOS 레이어 · X11)는 완성된
+        //   채로 나타난다. Windows는 숨긴 창의 그리기가 남지 않을 수 있어 보인 직후 같은 차례에 한 번 더 그린다.
+        //   Wayland는 `with_visible`·`set_visible`이 no-op(늘 보임)이라 종전과 같다.
+        self.paint();
+        win.set_visible(true);
+        #[cfg(windows)]
+        self.paint();
         win.focus_window();
-        self.window = Some(win);
     }
 
     /// ★ 조합 중 글자 비움(10-17 사용자 신고 — 다른 Windows PC에서 **검색어에 한글 1글자가 닫았다 열어도 남음**):
