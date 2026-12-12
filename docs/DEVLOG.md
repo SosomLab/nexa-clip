@@ -2,6 +2,10 @@
 
 > 시간 역순. 항목당 1~2줄. **상세는 [journal](journal/)**, 여기는 요약 + 링크.
 
+## 2026-12-13 (3차 · windows) — T-100 전파 워커 동시 1개(`05afff8` · `outq.rs`) · T-96 피어별 최신 한 칸(`0512387`) + 릴레이 액터 송신 역압·채널별 수신 상한(`de5a031`) · T-101 1차(`b5a057b`) · 브랜치 `fix/sync-bounds-12-13` · Windows 462/0/3 · 2.54 MB · E2E ✓ · [22 I-14](22-upstream-beep-liaison.md) · [journal](journal/2026-12-13.md)
+
+## 2026-12-13 (1~2차 · windows) — 세션 재편 · 6 저장소 최신화(clip 126 ff) · 외부 상태(choco 포터블 0.2.12 Pending · winget 0.2.11 대기) · Windows 시험 전 단계 ✓(451/0/3 · 2.53 MB) · 작업판 신설 · [journal](journal/2026-12-13.md)
+
 ## 2026-12-12 (7차 · mac) — 팝업 앞 빈 창 깜빡임(Windows 신고) 수정 `fbf957f` = 팝업을 숨긴 채 만들고 첫 그리기 뒤에 보임(병합 `543a874` · 원인 추정 · Windows 해소 여부 미검증 = 사용자 실기) · ★ **v0.2.14 배포**(태그 `9406cff` · release `48986946654` 12/12 ✓ 1차 · 자산 15) · brew `97e8d46` ✓ · pkg.sosomlab.com APT+RPM 0.2.14 ✓ · choco 설치본·포터블·winget skip · 실기 P2-28 · [journal](journal/2026-12-12.md) 7차
 
 ## 2026-12-12 (6차 · mac) — ★ 창 캡처 진짜 원인 = **창 투명도**(alphaValue < 1 → `kCGWindowAlpha` < 1 → 캡처 도구가 건너뜀 · 4차의 창 층 판단은 오판) → `68e8a03` mac 창 알파 1.0 + 창 틀 뷰 알파(병합 `babb5ea`) · ★ **v0.2.13 배포**(태그 `464de84` · release `48983423433` 12/12 ✓ 1차 · 자산 15) · brew `4ec30ff` ✓ · pkg.sosomlab.com APT+RPM 0.2.13 ✓ · choco 설치본·포터블·winget skip(앞 버전 검수 중) · 실기 = 화면 투명 효과·그림자 · [journal](journal/2026-12-12.md) 6차

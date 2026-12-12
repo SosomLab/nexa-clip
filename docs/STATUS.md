@@ -4,6 +4,15 @@
 
 ---
 
+## 2026-12-13 3차 (windows) — T-100 · T-96 동기화 큐 상한 코드 ✅(브랜치 `fix/sync-bounds-12-13` · 미병합 · 미push)
+
+**변경**: 전파 워커 동시 1개·최신 한 건(`05afff8`) · 피어별 최신 한 칸(`0512387`) · 릴레이 액터 송신 역압·채널별 수신 상한 64MiB(`de5a031`) · T-101 1차(`b5a057b`).
+**검증(Windows)**: test 462/0/3 · fmt · check-3os ✓ · Release 2.54 MB · E2E 3종 ✓ · 유휴 WS 9.8 MB.
+**남은 것**: 동기화 2-인스턴스 폭주 실측 · 릴레이 큰 항목 실기(이 PC 불가 — 수신이 사용자 클립보드를 덮음) · [22 I-14](22-upstream-beep-liaison.md) beep 판단.
+**상세**: [journal 12-13 3차](journal/2026-12-13.md).
+
+---
+
 ## 2026-12-13 2차 (windows) — Windows 시험 전 단계 통과(v0.2.14 상당 · 설치본 비접촉)
 
 **결과**: test 451/0/3 · fmt ✓ · check-3os ✓(rustc 1.100.1) · Release 2.53 MB · popup-cmd-e2e 8/0 · settings-cmd-e2e 9/0 · endsession ✓ · 콜드 스타트 56~156 ms · 유휴 WS 9.7~11.1 MB.
