@@ -2,6 +2,8 @@
 
 > 시간 역순. 항목당 1~2줄. **상세는 [journal](journal/)**, 여기는 요약 + 링크.
 
+## 2026-12-12 (5차 · mac) — ★ **v0.2.12 배포**(태그 `2c136f6` · release `48980539374` 12/12 ✓ 1차 · 자산 15 · ci `48980320023` ✓) · 내용 = mac 최상위 고정 창 캡처 `2290b16` + 팝업 보기 전환 키 `92b6df7` · brew `5d4b80e` ✓ · pkg.sosomlab.com APT+RPM 0.2.12 ✓ · choco 포터블 0.2.11 승인 → 0.2.12 제출 · 설치본 0.2.11 미승인(Scan "Flagged as a Note") → 0.2.12 skip · winget 0.2.11 PR 병합 대기 → skip · [journal](journal/2026-12-12.md) 5차
+
 ## 2026-12-12 (4차 · mac) — mac 최상위 고정 창이 창 캡처 도구(Shottr)에 안 잡히던 것 수정 `2290b16`(포커스 동안 일반 층 · 실측 layer 0 ↔ 3) · 팝업 보기 전환 키 `92b6df7`(`key.view_*` · `ui.popup_view` 저장 · popup-cmd-e2e 8/8) → main 로컬 병합 `8e5f288`(미push · 사용자 지시 대기) · test -p nexa-clip 84/0/1 · check-3os ✓ · v0.2.12 후보 · 실기 P2-26·27 · [journal](journal/2026-12-12.md) 4차
 
 ## 2026-12-12 (3차 · mac) — v0.2.11 게시 검수 재조회: winget #503763·#503764 `Validation-Completed`(설치 검증 통과 · 남은 것 = 모더레이터 병합) · choco 설치본·포터블 0.2.11 자동 검증·패키지 시험 통과(스캔 대기 · 미승인) · brew·pkg.sosomlab.com 변동 없음 · 시험 잔여물 정리 · T-101 원인 확정(`nclip-plat` clipboard 시험)·사용자 고지 · 코드 변경 0 · [journal](journal/2026-12-12.md) 3차
