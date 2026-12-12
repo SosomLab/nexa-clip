@@ -260,6 +260,8 @@ pub(crate) struct MainWin {
     caret_phase: bool,
     /// ★ 최상위 고정 상태(`ui.always_on_top` 영속 — 셸이 넘겨준다).
     always_top: bool,
+    /// 우리 창 묶음(메인·설정·팝업)에 포커스가 있는가(12-12 · macOS 최상위 층 전환 · `on_top_level`).
+    group_focused: bool,
     /// ★ 감시 끄기(09-04) — 셸이 캡처를 버린다. 툴바 토글 표시용.
     watch_off: bool,
     rows: Vec<Row>,
@@ -396,6 +398,7 @@ impl MainWin {
             search_lang: current_lang(),
             caret_phase: true,
             always_top: false,
+            group_focused: false,
             rows: Vec::new(),
             sel: 0,
             scroll: 0,
@@ -587,14 +590,25 @@ impl MainWin {
 
     pub(crate) fn apply_always_top(&mut self, on: bool) {
         self.always_top = on;
-        if let Some(w) = &self.window {
-            w.set_window_level(if on {
-                winit::window::WindowLevel::AlwaysOnTop
-            } else {
-                winit::window::WindowLevel::Normal
-            });
-        }
+        self.apply_level();
         self.redraw();
+    }
+
+    fn apply_level(&self) {
+        if let Some(w) = &self.window {
+            w.set_window_level(crate::settings_win::on_top_level(
+                self.always_top,
+                self.group_focused,
+            ));
+        }
+    }
+
+    /// ★ 우리 창 묶음의 포커스(12-12) — macOS 최상위 창은 포커스 동안 일반 층(창 캡처 대상) · 바뀔 때만 다시 건다.
+    pub(crate) fn set_group_focus(&mut self, on: bool) {
+        if self.group_focused != on {
+            self.group_focused = on;
+            self.apply_level();
+        }
     }
 
     pub(crate) fn set_theme(&mut self, t: Theme) {
@@ -687,9 +701,10 @@ impl MainWin {
             Err(e) => eprintln!("softbuffer context 실패: {e}"),
         }
         win.set_ime_allowed(true); // 한글 조합 중 검색(Preedit)
-        if self.always_top {
-            win.set_window_level(winit::window::WindowLevel::AlwaysOnTop);
-        }
+        win.set_window_level(crate::settings_win::on_top_level(
+            self.always_top,
+            self.group_focused,
+        ));
         win.focus_window();
         self.window = Some(win);
     }

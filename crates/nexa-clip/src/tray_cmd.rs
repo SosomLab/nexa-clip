@@ -979,6 +979,10 @@ impl Shell {
         if self.focus.changed(v.keeps_active, v.grace, Instant::now()) {
             self.apply_main_transparency(&v);
         }
+        // ★ macOS 최상위 창 층 전환(12-12 · 창 캡처) — 묶음에 포커스가 있으면 일반 층 · 없으면 floating.
+        let gf = self.focus.any_focused();
+        self.main.set_group_focus(gf);
+        self.app.set_group_focus(gf);
     }
 
     /// 항목 하나 삭제 — 이력 · 전송 · 섬네일 · 색인 · 저장소 · 트레이(메인·팝업 창 갱신은 호출자가 · 11-08 분리: 메인 Delete ·
@@ -1408,6 +1412,7 @@ impl Shell {
         // 메인창 X/Esc = 항상 숨김(상주 유지 — 종료는 트레이 Quit만 · 08-30 확정 계승).
         self.save_main_geom();
         self.main.close();
+        self.focus_group_changed(); // 닫힌 창은 Focused(false)를 안 보낼 수 있다 — 남은 창의 층·투명도 재판정
     }
 
     /// ★ 메인창 기하 저장(09-01 사용자 요청 "닫힌 위치에 다시") — `ui.win_*` 키(예약되어 있던 자리).
@@ -2702,6 +2707,7 @@ impl Shell {
     ///   | `popup.key:up` · `popup.key:down` | 선택 한 칸(실제 ↑/↓와 같은 본문) |
     ///   | `popup.dump:<파일>` | 팝업 상태(`이름=값` 줄)를 파일로 |
     ///   | `popup.close` | 팝업을 닫는다 |
+    ///   | `main.open` | 메인창을 연다(트레이 "열기"와 같은 길 · 12-12 창 층 측정용) |
     ///   | `shell.sleep:<ms>` | 다음 명령까지 기다린다 |
     ///   | `shell.quit` | 상주를 끝낸다(저장 마감 경로) |
     ///
@@ -2738,6 +2744,8 @@ impl Shell {
             }
         } else if id == "popup.close" {
             self.close_popup();
+        } else if id == "main.open" {
+            let _ = self.proxy.send_event(ShellEvent::Open);
         } else if let Some(ms) = id.strip_prefix("shell.sleep:") {
             let ms: u64 = ms.parse().unwrap_or(0);
             self.startup_until = Some(Instant::now() + Duration::from_millis(ms.min(10_000)));

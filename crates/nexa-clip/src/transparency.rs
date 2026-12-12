@@ -174,6 +174,11 @@ impl FocusGroup {
         }
     }
 
+    /// 우리 창 중 하나라도 포커스가 있는가(설정과 무관 · 12-12 macOS 최상위 층 전환).
+    pub(crate) fn any_focused(&self) -> bool {
+        self.main_active || self.aux_focus.is_some()
+    }
+
     /// 묶음 활성 — 메인 포커스 · 또는(`keeps_active`) 보조 창 포커스.
     pub(crate) fn active(&self, keeps_active: bool) -> bool {
         self.main_active || (self.aux_focus.is_some() && keeps_active)
@@ -212,6 +217,28 @@ impl FocusGroup {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// ★ 12-12 창 캡처 — macOS만 묶음 포커스 동안 일반 층(캡처 도구는 층 0 창만 고른다) · 다른 OS는 늘 최상위.
+    #[test]
+    fn on_top_level_drops_to_normal_only_on_focused_mac() {
+        use crate::settings_win::on_top_level;
+        use winit::window::WindowLevel::{AlwaysOnTop, Normal};
+        assert_eq!(on_top_level(false, false), Normal);
+        assert_eq!(on_top_level(false, true), Normal);
+        assert_eq!(on_top_level(true, false), AlwaysOnTop);
+        let focused = if cfg!(target_os = "macos") {
+            Normal
+        } else {
+            AlwaysOnTop
+        };
+        assert_eq!(on_top_level(true, true), focused);
+        let mut g = FocusGroup::new();
+        assert!(!g.any_focused());
+        g.set_aux(7, true); // 설정·팝업 포커스도 묶음 포커스다(keeps_active 설정과 무관)
+        assert!(g.any_focused() && !g.active(false));
+        g.set_aux(7, false);
+        assert!(!g.any_focused());
+    }
 
     const G: Duration = Duration::from_millis(150);
 

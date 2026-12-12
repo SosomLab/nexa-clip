@@ -112,6 +112,8 @@ pub(crate) struct App {
     anchor: Option<(i32, i32, u32, u32)>,
     /// ★ 메인창이 최상위면 설정 창도 최상위(가려지지 않게).
     on_top: bool,
+    /// 우리 창 묶음(메인·설정·팝업)에 포커스가 있는가(12-12 · macOS 최상위 층 전환).
+    group_focused: bool,
     /// ★ 단축키 캡처 오버레이(09-04 사용자 — 설정 창 안 모달): 대상 키 · 지금까지 누른 조합 · 버튼 셋.
     capture: Option<HotkeyCapture>,
     /// ★ 라이선스 문맥(10-10 P4 · 프로세스에 하나 · 데이터 폴더/license → 기기 공용).
@@ -161,7 +163,7 @@ struct HotkeyCapture {
 /// ★ 기동 명령 중 **상주 셸이 처리하는 것**(11-16 · T-84 확장 — 팝업 비접촉 시험): `popup.*` · `clip.*` · `shell.*`.
 ///   같은 환경변수(`NEXA_CLIP_STARTUP_CMD`)를 설정 창 큐와 셸 큐가 접두로 나눠 갖는다 — 명령 표 = `tray_cmd.rs` `startup_cmd`.
 pub(crate) fn is_shell_cmd(c: &str) -> bool {
-    ["popup.", "clip.", "shell."]
+    ["popup.", "clip.", "shell.", "main."]
         .iter()
         .any(|p| c.starts_with(p))
 }
@@ -201,6 +203,7 @@ impl App {
             resident,
             anchor: None,
             on_top: false,
+            group_focused: false,
             capture: None,
             licensing,
             view: View::Settings,
@@ -563,11 +566,15 @@ impl App {
     pub(crate) fn set_level(&mut self, on_top: bool) {
         self.on_top = on_top;
         if let Some(w) = &self.window {
-            w.set_window_level(if on_top {
-                winit::window::WindowLevel::AlwaysOnTop
-            } else {
-                winit::window::WindowLevel::Normal
-            });
+            w.set_window_level(on_top_level(on_top, self.group_focused));
+        }
+    }
+
+    /// ★ 우리 창 묶음의 포커스(12-12) — macOS 최상위 창의 층 전환([`on_top_level`]). 바뀔 때만 다시 건다.
+    pub(crate) fn set_group_focus(&mut self, on: bool) {
+        if self.group_focused != on {
+            self.group_focused = on;
+            self.set_level(self.on_top);
         }
     }
 
@@ -739,11 +746,7 @@ impl App {
         // ★ 창 투명도(11-06) — 새 창은 포커스 값(`ui.transparency`)으로 시작한다.
         let _ = crate::transparency::apply(&win);
         // ★ 메인창이 최상위면 설정 창도 최상위(09-04 사용자 — 메인창 뒤로 숨지 않게).
-        win.set_window_level(if self.on_top {
-            winit::window::WindowLevel::AlwaysOnTop
-        } else {
-            winit::window::WindowLevel::Normal
-        });
+        win.set_window_level(on_top_level(self.on_top, self.group_focused));
         if let Some((_, _, key)) = &placement {
             let now = Instant::now();
             self.conf.set("ui.set_mon", key.clone(), now);
@@ -2709,6 +2712,20 @@ pub(crate) fn run() {
 /// ★ 창을 진짜 앞으로(09-01 사용자 실기 "트레이 클릭 시 창이 뒤로 숨음") —
 /// Windows는 포그라운드 권한 규칙 때문에 `focus_window()`만으로는 작업표시줄만 깜밖이고
 /// 말아서, K-1의 AttachThreadInput 문법(`nclip_plat::paste::force_foreground`)을 재사용한다.
+/// ★ 최상위 고정 창의 레벨(12-12 · 창 캡처) — macOS는 레벨이 곧 **창 층**(`kCGWindowLayer`)이다:
+///   `AlwaysOnTop` = floating(층 3)이라 화면 캡처 도구의 "활성 창 캡처"(층 0 일반 창만 고른다 · Shottr 등)가
+///   우리 창을 건너뛰고 **바로 아래 창**을 찍는다. Windows(`WS_EX_TOPMOST`)·X11(`_NET_WM_STATE_ABOVE`)은
+///   같은 종류의 창에 붙는 상태 표지라 캡처 대상에서 빠지지 않는다.
+///   → macOS만: 우리 창 묶음에 포커스가 있는 동안은 일반 층으로 내린다(키 창은 어차피 맨 앞이다) ·
+///   포커스가 나가면 다시 올려 다른 앱 창 위에 머문다.
+pub(crate) fn on_top_level(on_top: bool, group_focused: bool) -> winit::window::WindowLevel {
+    if on_top && !(cfg!(target_os = "macos") && group_focused) {
+        winit::window::WindowLevel::AlwaysOnTop
+    } else {
+        winit::window::WindowLevel::Normal
+    }
+}
+
 pub(crate) fn bring_to_front(win: &winit::window::Window) {
     #[cfg(windows)]
     {
