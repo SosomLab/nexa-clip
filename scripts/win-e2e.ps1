@@ -88,6 +88,8 @@ public static class W32 {
         return list;
     }
     public static IntPtr Fg() { return GetForegroundWindow(); }
+    public static uint FgPid() { uint pid; GetWindowThreadProcessId(GetForegroundWindow(), out pid); return pid; }
+    public static void AltTap() { keybd_event(0x12, 0, 0, UIntPtr.Zero); keybd_event(0x12, 0, 2, UIntPtr.Zero); }
     public static string FgTitle() {
         var sb = new StringBuilder(512); GetWindowTextW(GetForegroundWindow(), sb, 512); return sb.ToString();
     }
@@ -143,24 +145,30 @@ function Mark([string]$Step, [bool]$Ok, [string]$Note) {
 # ★ 키는 **우리 창이 포그라운드일 때만** 보낸다(10-10 협업 세션 제안 · 사고 후속): SetForegroundWindow가 거부되면(포그라운드 잠금 ·
 #   사용자가 그 순간 다른 창을 쓰는 중) SendKeys는 그때 앞에 있는 창(= 사용자 창)으로 가므로, 확인 실패 = **입력 없이 예외**(그 단계 FAIL·중단).
 #   스크립트의 모든 키 전송은 이 함수 하나를 거친다(맨 SendWait 호출 금지).
-function Send-To([IntPtr]$Hwnd, [string]$KeysText, [int]$WaitMs = 1500) {
-    [void][W32]::SetForegroundWindow($Hwnd)
-    $deadline = (Get-Date).AddMilliseconds($WaitMs)
-    while ([W32]::Fg() -ne $Hwnd -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 50 }
-    if ([W32]::Fg() -ne $Hwnd) {
-        throw ("키 전송 중단 — 대상 창(hwnd {0})이 포그라운드가 아님(지금 '{1}') · 입력을 보내지 않았다" -f $Hwnd, [W32]::FgTitle())
+# 포그라운드 확보(Send-To·Send-Chord 공통). 거부되면(포그라운드 잠금 · 12-13 S5) **지금 전면이 우리 것일 때만**
+#   — 스크립트 대상 창 또는 우리가 띄운 nexa-clip(tray·settings) 프로세스의 창(PID 대조) — Alt 한 번 탭 뒤 1회 재시도.
+#   전면이 사용자 창이면 Alt를 보내지 않는다(33 §12 사용자 창 접촉 0). 그래도 아니면 입력 없이 예외.
+function Get-Fg([IntPtr]$Hwnd, [int]$WaitMs) {
+    for ($try = 0; $try -lt 2; $try++) {
+        [void][W32]::SetForegroundWindow($Hwnd)
+        $deadline = (Get-Date).AddMilliseconds($WaitMs)
+        while ([W32]::Fg() -ne $Hwnd -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 50 }
+        if ([W32]::Fg() -eq $Hwnd) { return }
+        $ours = @($script:targetProc, $tray, $settings) | Where-Object { $_ } | ForEach-Object { [uint32]$_.Id }
+        if ($try -gt 0 -or -not ($ours -contains [W32]::FgPid())) { break }
+        Write-Host ("  포그라운드 잠금 — 전면이 우리 창('{0}')이라 Alt 탭 뒤 재시도" -f [W32]::FgTitle())
+        [W32]::AltTap(); Start-Sleep -Milliseconds 100
     }
+    throw ("키 전송 중단 — 대상 창(hwnd {0})이 포그라운드가 아님(지금 '{1}') · 입력을 보내지 않았다" -f $Hwnd, [W32]::FgTitle())
+}
+function Send-To([IntPtr]$Hwnd, [string]$KeysText, [int]$WaitMs = 1500) {
+    Get-Fg $Hwnd $WaitMs
     Start-Sleep -Milliseconds 120
     [System.Windows.Forms.SendKeys]::SendWait($KeysText)
 }
 # Send-To와 같은 포그라운드 확인 뒤 키 화음(keybd_event) — 전역 단축키 전용(12-13).
 function Send-Chord([IntPtr]$Hwnd, [byte[]]$Vks, [int]$WaitMs = 1500) {
-    [void][W32]::SetForegroundWindow($Hwnd)
-    $deadline = (Get-Date).AddMilliseconds($WaitMs)
-    while ([W32]::Fg() -ne $Hwnd -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 50 }
-    if ([W32]::Fg() -ne $Hwnd) {
-        throw ("키 전송 중단 — 대상 창(hwnd {0})이 포그라운드가 아님(지금 '{1}') · 입력을 보내지 않았다" -f $Hwnd, [W32]::FgTitle())
-    }
+    Get-Fg $Hwnd $WaitMs
     Start-Sleep -Milliseconds 120
     [W32]::Chord($Vks)
 }
