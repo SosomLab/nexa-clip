@@ -2,7 +2,7 @@
 //!
 //! - Windows = 레이어드 창 알파(`WS_EX_LAYERED` + `SetLayeredWindowAttributes(LWA_ALPHA)`) · 불투명(255)이면 레이어드를
 //!   떼어 종전 그대로(합성 비용 0).
-//! - macOS = `NSWindow alphaValue`(NSView → window · `msg_send!` 직접 — objc2 feature 추가 없음).
+//! - macOS = 창 틀 뷰(NSThemeFrame) `alphaValue` + 비불투명 창(12-12 — `NSWindow alphaValue`는 창 캡처 도구가 창을 건너뛰게 한다 · `msg_send!` 직접).
 //! - Linux X11(XWayland 포함) = `_NET_WM_WINDOW_OPACITY`(CARDINAL · 합성 WM이 반영) — **지속 연결 + `check()` 동기 확인**.
 //!   dir3 11-01 GNOME 실기로 확정한 결함: 매번 새 연결을 열어 쓰고 바로 닫으면 연결 종료가 버퍼의 요청 처리와 경합해
 //!   쓰기가 가끔 **버려졌다**(Alt+Tab처럼 빠른 전환에서 잦음). 같은 연결에서 응답을 기다린 뒤에는 36/36 반영.
@@ -52,23 +52,52 @@ pub fn set_hwnd_alpha(hwnd: isize, alpha: u8) -> bool {
     }
 }
 
-/// macOS — NSView가 속한 `NSWindow`의 `alphaValue`(0.0~1.0). 창이 없으면(아직 안 붙음) `false`. 메인 스레드에서 부른다.
+/// macOS — 창 투명도를 **창 틀 뷰(NSThemeFrame)의 `alphaValue`** 로 건다(12-12). 창이 없으면(아직 안 붙음) `false`.
+/// 메인 스레드에서 부른다.
+///
+/// ★ `NSWindow alphaValue`를 쓰지 않는 이유(12-12 사용자 · Shottr 실측): 창 알파가 1 미만이면 창 서버의
+///   `kCGWindowAlpha`가 1 미만으로 보고되고, 화면 캡처 도구의 "활성 창 캡처"가 그런 창을 **후보에서 뺀다**
+///   (투명도 5 % = 다른 창이 찍힘 · 0 % = 정상 — Dock 숨김·최상위 고정과 무관). 틀 뷰 알파는 창 안 합성이라
+///   창 서버가 보는 창 알파는 1.0 그대로다. 창은 비불투명 + 투명 배경으로 바꿔 뒤가 비치게 한다(1.0이면 원복).
 #[cfg(target_os = "macos")]
 #[must_use]
 pub fn set_ns_view_window_alpha(ns_view: *mut core::ffi::c_void, alpha: f64) -> bool {
-    use objc2::msg_send;
-    use objc2::runtime::AnyObject;
+    use objc2::runtime::{AnyObject, Bool};
+    use objc2::{class, msg_send};
     if ns_view.is_null() {
         return false;
     }
     let view = ns_view.cast::<AnyObject>();
-    // SAFETY: 살아 있는 winit 창의 NSView · `window`는 NSWindow 또는 nil · `setAlphaValue:`는 CGFloat(f64) 하나.
+    let alpha = alpha.clamp(0.0, 1.0);
+    let opaque = alpha >= 1.0;
+    // SAFETY: 살아 있는 winit 창의 NSView · `window`/`contentView`/`superview`는 객체 또는 nil(nil 수신은 no-op) ·
+    //   `setAlphaValue:`는 CGFloat(f64) · `setOpaque:`는 BOOL · `setBackgroundColor:`는 NSColor(자동 해제 객체).
     unsafe {
         let win: *mut AnyObject = msg_send![view, window];
         if win.is_null() {
             return false;
         }
-        let _: () = msg_send![win, setAlphaValue: alpha.clamp(0.0, 1.0)];
+        let content: *mut AnyObject = msg_send![win, contentView];
+        let frame: *mut AnyObject = if content.is_null() {
+            core::ptr::null_mut()
+        } else {
+            msg_send![content, superview]
+        };
+        if frame.is_null() {
+            // 틀 뷰를 못 찾으면 종전 방식(창 알파)으로라도 건다 — 투명도 자체는 유지.
+            let _: () = msg_send![win, setAlphaValue: alpha];
+            return true;
+        }
+        let _: () = msg_send![win, setAlphaValue: 1.0f64]; // 종전 방식의 잔여 값 제거
+        let color: *mut AnyObject = if opaque {
+            msg_send![class!(NSColor), windowBackgroundColor]
+        } else {
+            msg_send![class!(NSColor), clearColor]
+        };
+        let _: () = msg_send![win, setOpaque: Bool::new(opaque)];
+        let _: () = msg_send![win, setBackgroundColor: color];
+        let _: () = msg_send![frame, setAlphaValue: alpha];
+        let _: () = msg_send![win, invalidateShadow];
     }
     true
 }
