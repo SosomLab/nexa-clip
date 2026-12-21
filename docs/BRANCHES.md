@@ -4,6 +4,7 @@
 
 | 브랜치 | 생성 | 병합 | 커밋 수 | 요약 |
 |---|---|---|---:|---|
+| `fix/stale-front-replace-12-22` | 2026-12-22 | 2026-12-22 → main `--no-ff` 병합 `196b02b`(개발 · push `06ee1e8..9139bd3` · ci `50832166933` ✓ · **태그 `v0.2.15` = `9139bd3`** · release `50832174053` 12/12 ✓) | 1 | `1345a4e` 맨 앞 항목(고정 포함)을 다른 내용이 덮던 것 — `History::push_owned` 다음 장면 교체에 시간 창(`SCENE_WINDOW_MS` 2초)·고정 보호·내용 확인(`is_next_scene`) · 전부 0바이트 캡처 거름 · 시험 4(수정 전 실패 확인) · test 465/0/2 · check-3os ✓ · 실기 미실시(P2-29) |
 | `test/sync-e2e-bigburst-12-13` | 2026-12-13 | 2026-12-13 → main `--no-ff` 병합 `6ebbdd1`(개발 · push `85d95aa..86751fd` · ci `49003122583` ✓) | 1 | `cf6e59e` sync-cmd-e2e 판정 ④ 큰 폭주(1MB×12 · LAN · `SYNC_E2E_NBIG`) · 협업 검증 11/0 ×2 · T-100 덮어쓰기 0 → 안전망으로 종결 |
 | `feat/test-no-lan-12-13` | 2026-12-13 | 2026-12-13 → main `--no-ff` 병합 `007b56b`(개발 · push `22ac5d6..85d95aa` · ci `49002345027` ✓) | 2 | `7ba4a31` LAN 끄기 시험 스위치 `NEXA_CLIP_TEST_NO_LAN` · sync-cmd-e2e 릴레이 모드 · `dba1129` 시각 정규식(협업 지적) · 협업 검증 relay 10/0 ×2 |
 | `feat/test-isolate-12-13` | 2026-12-13 | 2026-12-13 → main `--no-ff` 병합 `feb8fcf`(개발 · rebase 뒤 협업 push) | 1 | `6822a28` 시험 격리 스위치 `NEXA_CLIP_TEST_ISOLATE`(감시·수신 게시·사전 캐시 게시 차단) · 기동 명령 `clip.pushn` · `scripts/sync-cmd-e2e.sh` 10판정 · 협업 검증 462/0/3 · check-3os ✓ · sync-cmd-e2e 10/0 ×2 |
