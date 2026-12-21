@@ -74,6 +74,10 @@ pub struct HistoryItem {
     bytes: u64,
     /// 내용 지문(빠른 동일성 후보 판정).
     fingerprint: u64,
+    /// ★ 이 항목에 **새 캡처 장면이 마지막으로 들어온 시각**(epoch ms · 12-22) — 새 항목·장면 교체 때만 찍는다.
+    /// 0 = 확정된 내용(저장소 복원 · 승격 · 편집) → 이름만 늘어난 다음 캡처가 덮지 못한다([`SCENE_WINDOW_MS`]).
+    /// 영속하지 않는다(재시작 뒤의 캡처는 어떤 항목의 다음 장면도 아니다).
+    scene_ms: u64,
 }
 
 /// 벽시계 epoch ms — 보관 기간 판정은 달력 시간이 맞다(단조 시계 아님).
@@ -124,6 +128,7 @@ impl HistoryItem {
             bytes,
             fingerprint,
             blob_refs,
+            scene_ms: 0,
         }
     }
 
@@ -199,6 +204,13 @@ fn is_text_like(fmt: &str) -> bool {
         || crate::capture::is_rtf_format(fmt)
         || crate::capture::plain_rank(fmt).is_some()
 }
+
+/// ★ 다음 장면 시간 창(ms · 12-22) — 맨 앞 항목에 새 캡처 장면이 들어온 뒤 이 안에 온, **표현 이름만 늘어난**
+/// 같은 앱의 캡처만 그 항목의 다음 장면(플러시 중간 → 완본)으로 본다. `coalesces`의 계약("시간 창은 호출자가
+/// 잰다")을 이력도 지킨다 — `watch` 명령은 500ms로 재고 있었고 상주 셸의 이력에는 창이 없었다. 큰 그림의
+/// 지연 읽기·캡처 대기 줄을 감안해 넉넉히 잡는다(사람이 같은 앱에서 서로 다른 것을 이 안에 두 번 복사하는
+/// 경우는 종전 D-80의 절충 그대로다).
+pub const SCENE_WINDOW_MS: u64 = 2_000;
 
 /// [`History::push`]의 결과 — 호출자가 화면 갱신 여부를 판단한다.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -299,6 +311,46 @@ fn is_subset(sub: &[RawRep], sup: &[RawRep]) -> bool {
             sup.iter()
                 .any(|s| canon_format(&s.format) == canon_format(&r.format) && s.data == r.data)
         })
+}
+
+/// ★ 이 캡처가 맨 앞 항목의 **다음 장면**인가(12-22) — 그렇다면 항목을 그 내용으로 교체한다(D-80).
+///
+/// 내용 판정([`coalesces_parts`])은 표현 **이름**만 본다(이름 집합이 같으면 바이트까지 · 늘었으면 이름만) —
+/// 시간 창은 호출자 몫인데 이력은 재지 않았다. 그래서 맨 앞 항목이 아무리 오래됐어도, 같은 앱에서 온
+/// **전혀 다른 내용**이 표현 이름만 더 많으면(평문 → 평문 + HTML) 그 항목을 덮었다. 교체는 id·고정을
+/// 물려받으므로 **고정해 둔 글의 내용이 통째로 바뀌었다**(사용자 신고 · 붙여넣기로 고정 항목이 맨 앞에
+/// 올라온 뒤 같은 앱에서 서식 있는 것을 복사).
+///
+/// | 경우 | 판정 |
+/// |---|---|
+/// | 앞 장면의 표현이 **같은 바이트로 전부** 실려 왔다(동일 재게시 · 같은 복사의 완본) | 교체 — 잃는 것이 없다 |
+/// | 앞 장면의 내용을 **비운 채** 왔다(지연 제공 표현을 못 읽은 장면) | 교체 안 함 |
+/// | 이름만 늘었다 · 고정 항목 | 교체 안 함 — 고정은 사용자가 지키라고 한 내용이다 |
+/// | 이름만 늘었다 · 새 캡처 장면이 [`SCENE_WINDOW_MS`] 안에 들어온 항목 | 교체(플러시 중간 → 완본) |
+/// | 이름만 늘었다 · 그 밖(복원 · 승격 · 편집 · 창 밖) | 교체 안 함 |
+fn is_next_scene(front: &HistoryItem, snap: &ClipSnapshot, now_ms: u64) -> bool {
+    if !coalesces_parts(
+        front.source_app.as_deref(),
+        &front.reps,
+        snap.source_app.as_deref(),
+        &snap.reps,
+    ) {
+        return false;
+    }
+    let core = || front.reps.iter().filter(|r| !is_volatile_format(&r.format));
+    // 같은 이름의 표현이 다음 장면에 `pred`를 만족하며 있는가.
+    let has = |f: &RawRep, pred: &dyn Fn(&RawRep) -> bool| {
+        snap.reps.iter().any(|r| r.format == f.format && pred(r))
+    };
+    // 본문이 내려간 항목(냉 본문 GC · 지연 로드 전)은 바이트를 모른다 — "그대로 실려 왔다"고 말할 수 없다.
+    if front.is_loaded() && core().all(|f| has(f, &|r| r.data == f.data)) {
+        return true;
+    }
+    let hollowed = core().any(|f| !f.data.is_empty() && has(f, &|r| r.data.is_empty()));
+    !hollowed
+        && !front.pinned
+        && front.scene_ms != 0
+        && now_ms.saturating_sub(front.scene_ms) <= SCENE_WINDOW_MS
 }
 
 fn same_content(a: &[RawRep], b: &[RawRep]) -> bool {
@@ -419,6 +471,7 @@ impl History {
                 it.label = label;
                 it.thumb = None;
                 it.thumb_ref = None;
+                it.scene_ms = 0; // 편집 저장 = 확정된 내용.
                 true
             }
             None => false,
@@ -469,6 +522,7 @@ impl History {
         };
         let mut it = self.items.remove(i).unwrap_or_else(|| unreachable!());
         it.copies += 1;
+        it.scene_ms = 0; // 승격 = 확정된 내용.
         self.items.push_front(it);
         true
     }
@@ -574,14 +628,21 @@ impl History {
         label: String,
         thumb: Option<(u32, u32, Vec<u8>)>,
     ) -> Pushed {
+        self.push_owned_at(snap, kind, label, thumb, epoch_ms())
+    }
+
+    /// [`Self::push_owned`]의 시각 주입형(`now_ms` = epoch ms) — 다음 장면 시간 창([`SCENE_WINDOW_MS`]) 시험용.
+    pub fn push_owned_at(
+        &mut self,
+        snap: ClipSnapshot,
+        kind: ClipKind,
+        label: String,
+        thumb: Option<(u32, u32, Vec<u8>)>,
+        now_ms: u64,
+    ) -> Pushed {
         // ① 맨 위의 다음 장면인가(재게시 · 부분→완본) — 교체.
         if let Some(front) = self.items.front() {
-            if coalesces_parts(
-                front.source_app.as_deref(),
-                &front.reps,
-                snap.source_app.as_deref(),
-                &snap.reps,
-            ) {
+            if is_next_scene(front, &snap, now_ms) {
                 // ★ 교체는 같은 항목의 다음 장면 — id·핀을 지킨다(저장소도 같은 id로 덮는다).
                 let (id, pinned, copies, created_ms) =
                     (front.id, front.pinned, front.copies, front.created_ms);
@@ -599,6 +660,7 @@ impl History {
                     thumb_ref: None,
                     created_ms,
                     blob_refs: Vec::new(), // 신선 캡처 = 전부 적재.
+                    scene_ms: now_ms,
                 };
                 return Pushed::Replaced;
             }
@@ -612,6 +674,7 @@ impl History {
             {
                 let mut it = self.items.remove(i).unwrap_or_else(|| unreachable!());
                 it.copies += 1;
+                it.scene_ms = 0; // 승격 = 확정된 내용(다음 장면 창을 닫는다).
                 self.items.push_front(it);
                 return Pushed::Promoted;
             }
@@ -628,7 +691,8 @@ impl History {
         }) {
             let mut it = self.items.remove(i).unwrap_or_else(|| unreachable!());
             it.copies += 1;
-            // 승격은 기존 썸네일 유지 — 새로 왔으면(설정을 켠 뒤 재복사 등) 채운다.
+            it.scene_ms = 0; // 승격 = 확정된 내용(다음 장면 창을 닫는다).
+                             // 승격은 기존 썸네일 유지 — 새로 왔으면(설정을 켠 뒤 재복사 등) 채운다.
             if thumb.is_some() {
                 it.thumb = thumb;
                 it.thumb_ref = None; // 새 화소 — PNG는 셸이 다시 만든다.
@@ -639,7 +703,6 @@ impl History {
         // ③ 새 항목.
         let id = self.next_id;
         self.next_id += 1;
-        let now_ms = epoch_ms();
         self.items.push_front(HistoryItem {
             id,
             pinned: false,
@@ -654,6 +717,7 @@ impl History {
             thumb_ref: None,
             created_ms: now_ms,
             blob_refs: Vec::new(),
+            scene_ms: now_ms,
         });
         self.evict_over_cap();
         self.evict_over_budget(now_ms);
@@ -888,6 +952,132 @@ mod tests {
         assert_eq!(h.get(0).unwrap().label, "완본");
         assert_eq!(h.get(0).unwrap().copies, 1, "교체는 재복사가 아니다");
         assert_eq!(h.get(0).unwrap().reps.len(), 2, "완본 표현으로 바뀌었다");
+    }
+
+    /// ★ 12-22 사용자 신고("고정해 둔 글이 어느 순간 엉뚱한 내용으로 바뀌었다") — 붙여넣기로 맨 앞에 올라온
+    /// 고정 항목(평문 하나)이, 같은 앱에서 온 **다른 내용**의 복사(표현 이름만 더 많음)에 덮였다.
+    /// 다음 장면 교체는 방금 잡은 캡처의 연속에만 해당한다 — 고정 항목·승격된 항목·오래된 항목은 덮지 않는다.
+    #[test]
+    fn unrelated_richer_copy_does_not_overwrite_pinned_front() {
+        let mut h = History::new(10);
+        let prompt = snap("VMware Fusion", &[("public.utf8-plain-text", b"my prompt")]);
+        assert_eq!(push(&mut h, &prompt, "my prompt"), Pushed::New);
+        let id = h.get(0).unwrap().id;
+        assert!(h.set_pinned(id, true));
+        // 같은 앱의 전혀 다른 복사 — 평문 + HTML(이름 집합이 고정 항목의 상위집합).
+        let other = snap(
+            "VMware Fusion",
+            &[
+                ("public.utf8-plain-text", b"something else"),
+                ("public.html", b"<b>something else</b>"),
+            ],
+        );
+        assert_eq!(push(&mut h, &other, "something else"), Pushed::New);
+        assert_eq!(h.len(), 2);
+        let pin = h.get_by_id(id).unwrap();
+        assert!(pin.pinned, "고정 유지");
+        assert_eq!(pin.label, "my prompt");
+        assert_eq!(pin.reps[0].data, b"my prompt", "고정 항목의 내용은 그대로");
+    }
+
+    /// 고정이 아니어도 같다 — **승격으로 맨 앞에 온 항목**(붙여넣기 에코 · 재복사)은 이미 확정된 내용이라
+    /// 이름만 늘어난 다른 복사가 덮지 않는다(12-22 · 로그 실측: 같은 id에 다른 내용이 덮인 기록).
+    #[test]
+    fn unrelated_richer_copy_does_not_overwrite_promoted_front() {
+        let mut h = History::new(10);
+        let a = snap("Code", &[("public.utf8-plain-text", b"alpha")]);
+        let b = snap("Code", &[("public.utf8-plain-text", b"beta")]);
+        push(&mut h, &a, "alpha");
+        push(&mut h, &b, "beta");
+        assert_eq!(push(&mut h, &a, "alpha"), Pushed::Promoted);
+        let rich = snap(
+            "Code",
+            &[
+                ("public.utf8-plain-text", b"gamma"),
+                ("public.html", b"<i>gamma</i>"),
+            ],
+        );
+        assert_eq!(push(&mut h, &rich, "gamma"), Pushed::New);
+        assert_eq!(h.len(), 3);
+        assert_eq!(
+            h.get(1).unwrap().reps[0].data,
+            b"alpha",
+            "승격된 항목은 그대로"
+        );
+    }
+
+    /// 방금 잡은 캡처라도 **시간 창이 지나면** 다음 장면이 아니다(`coalesces`의 계약 — 시간 창은 호출자가 잰다).
+    /// 단 앞 장면의 내용이 **같은 바이트로 그대로 실려 온** 완본은 언제든 교체한다(잃는 것이 없다).
+    #[test]
+    fn scene_window_bounds_name_only_replacement() {
+        let mut h = History::new(10);
+        let t0 = 1_000_000;
+        let first = snap("Code", &[("public.utf8-plain-text", b"one")]);
+        let richer = snap(
+            "Code",
+            &[
+                ("public.utf8-plain-text", b"two"),
+                ("public.html", b"<b>two</b>"),
+            ],
+        );
+        h.push_owned_at(first.clone(), ClipKind::Text, "one".into(), None, t0);
+        // 창 밖 — 다른 내용이면 새 항목.
+        assert_eq!(
+            h.push_owned_at(
+                richer.clone(),
+                ClipKind::RichText,
+                "two".into(),
+                None,
+                t0 + SCENE_WINDOW_MS + 1
+            ),
+            Pushed::New
+        );
+        assert_eq!(h.len(), 2);
+        // 창 밖이어도 앞 장면의 바이트가 그대로 실린 완본은 교체(같은 복사의 완본 · 손실 0).
+        let full = snap(
+            "Code",
+            &[
+                ("public.utf8-plain-text", b"two"),
+                ("public.html", b"<b>two</b>"),
+                ("public.rtf", b"{two}"),
+            ],
+        );
+        assert_eq!(
+            h.push_owned_at(full, ClipKind::RichText, "two".into(), None, t0 + 60_000),
+            Pushed::Replaced
+        );
+        assert_eq!(h.len(), 2);
+        assert_eq!(h.get(0).unwrap().reps.len(), 3);
+        // 창 안 — 이름만 늘어난 다음 장면은 종전대로 교체(플러시 중간 → 완본 · 바이트가 달라도).
+        let mut h = History::new(10);
+        h.push_owned_at(first, ClipKind::Text, "one".into(), None, t0);
+        assert_eq!(
+            h.push_owned_at(richer, ClipKind::RichText, "two".into(), None, t0 + 300),
+            Pushed::Replaced
+        );
+        assert_eq!(h.len(), 1);
+    }
+
+    /// 다음 장면이 앞 장면의 내용을 **비운 채** 오면(지연 제공 표현을 못 읽은 장면) 교체하지 않는다 —
+    /// 12-22 로그 실측: 그림 항목(PNG)이 평문·TIFF·PNG 전부 0바이트인 장면으로 덮였다.
+    #[test]
+    fn emptier_scene_does_not_replace_front() {
+        let mut h = History::new(10);
+        let img = snap("Windows App", &[("public.png", b"\x89PNG-bytes")]);
+        let hollow = snap(
+            "Windows App",
+            &[
+                ("public.utf8-plain-text", b""),
+                ("public.tiff", b""),
+                ("public.png", b""),
+            ],
+        );
+        assert_eq!(push(&mut h, &img, "[이미지]"), Pushed::New);
+        assert_ne!(push(&mut h, &hollow, "빈 장면"), Pushed::Replaced);
+        assert!(
+            (0..h.len()).any(|i| h.get(i).unwrap().reps[0].data == b"\x89PNG-bytes"),
+            "그림 항목의 내용이 남아 있다"
+        );
     }
 
     /// 상한 — 오래된 것부터 잘린다. 줄이면 즉시 잘린다.
