@@ -44,6 +44,14 @@ pub fn note_remote_image() {
     }
 }
 
+/// 방금([`RDP_ECHO_MS`]) 동기화로 그림을 받았는가.
+#[cfg(target_os = "macos")]
+pub(crate) fn remote_image_recent() -> bool {
+    REMOTE_IMG_AT.lock().is_ok_and(|g| {
+        g.is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(RDP_ECHO_MS))
+    })
+}
+
 /// 방금([`RDP_ECHO_MS`]) 그림을 받았고, 지금 클립보드가 **원격 데스크톱이 올린 그림뿐**인가 — 그렇다면
 /// 감시는 이번 변화를 읽지 않고 넘긴다. 이름만 본다(내용에는 손대지 않는다).
 ///
@@ -73,8 +81,8 @@ pub(crate) fn rdp_echo_due(
 
 /// 셸이 **동기화 상대가 있는지** 알려 준다(12-26).
 ///
-/// macOS 감시는 상대가 있을 때만, 원격 데스크톱 앱이 올린 내용을 읽기 전에 동기화를 잠깐 기다린다
-/// (같은 내용이 동기화로 먼저 오면 원격 채널로는 청하지 않는다). 다른 OS에서는 아무 일도 하지 않는다.
+/// macOS 감시는 상대가 있을 때만, 원격 데스크톱 앱이 올린 그림을 읽기 전에 동기화를 잠깐 기다린다
+/// (같은 그림이 동기화로 먼저 오면 원격 채널로는 청하지 않는다). 다른 OS에서는 아무 일도 하지 않는다.
 pub fn set_sync_peers(on: bool) {
     #[cfg(target_os = "macos")]
     crate::watch_mac::set_sync_peers(on);

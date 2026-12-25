@@ -75,7 +75,20 @@ fn decode_beacon(b: &[u8]) -> Option<([u8; 16], String, u16)> {
 
 /// UDP 비콘 소켓 — 같은 PC의 두 인스턴스(`--profile`)도 함께 듣도록 주소 재사용 + 브로드캐스트.
 fn beacon_socket() -> std::io::Result<UdpSocket> {
-    nclip_sync::tcp::udp_beacon_socket(BEACON_PORT)
+    nclip_sync::tcp::udp_beacon_socket(beacon_port())
+}
+
+/// 비콘 포트 — 보통 [`BEACON_PORT`]. ★ 시험(12-26): env `NEXA_CLIP_TEST_BEACON_PORT=<포트>`면 그 포트로 보내고
+/// 듣는다 — 같은 PC의 시험 인스턴스끼리만 서로 찾고, 실제 기기(설치본 포함)에는 시험 비콘이 닿지 않는다.
+fn beacon_port() -> u16 {
+    static PORT: std::sync::OnceLock<u16> = std::sync::OnceLock::new();
+    *PORT.get_or_init(|| {
+        std::env::var("NEXA_CLIP_TEST_BEACON_PORT")
+            .ok()
+            .and_then(|v| v.parse::<u16>().ok())
+            .filter(|p| *p >= 1024)
+            .unwrap_or(BEACON_PORT)
+    })
 }
 
 /// LAN 직결 시작(핸들·암호가 있어야 태그가 선다). 이전 세대는 물러나고 새 세대가 선다.
@@ -181,8 +194,8 @@ pub(crate) fn spawn(
         .name("nclip-lan-beacon".into())
         .spawn(move || {
             let my_beacon = encode_beacon(&tags[1], &me_hex, port); // [1] = 오늘
-            // 송신 대상: 제한 브로드캐스트 + 기본 경로 인터페이스의 /24 지향 브로드캐스트
-            //   (가상 어댑터가 여럿이면 255.255.255.255가 엉뚱한 곳으로만 나가는 일이 있다).
+                                                                    // 송신 대상: 제한 브로드캐스트 + 기본 경로 인터페이스의 /24 지향 브로드캐스트
+                                                                    //   (가상 어댑터가 여럿이면 255.255.255.255가 엉뚱한 곳으로만 나가는 일이 있다).
             let targets = beacon_targets();
             let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
             let mut last_send = Instant::now() - BEACON_EVERY;
@@ -192,7 +205,10 @@ pub(crate) fn spawn(
             let mut rx_sec = Instant::now();
             let mut rx_count = 0u32;
             let mut buf = [0u8; 128];
-            println!("LAN 직결: 비콘 {BEACON_PORT}/udp · 수락 {port}/tcp — 같은 핸들·암호 기기를 찾습니다");
+            let beacon = beacon_port();
+            println!(
+                "LAN 직결: 비콘 {beacon}/udp · 수락 {port}/tcp — 같은 핸들·암호 기기를 찾습니다"
+            );
             while LAN_GEN.load(Ordering::Relaxed) == gen {
                 // LAN 피어가 붙어 있으면 30초 — 발견은 이미 됐고 새 기기 등장만 잡으면 된다.
                 let every = if crate::devices::online_via("LAN") > 0 {
@@ -238,7 +254,11 @@ pub(crate) fn spawn(
                     seen.clear();
                 }
                 if seen.insert(hex.clone()) {
-                    println!("LAN 직결: 비콘 수신 — {}… @ {} (tcp {their_port})", &hex[..8], from.ip());
+                    println!(
+                        "LAN 직결: 비콘 수신 — {}… @ {} (tcp {their_port})",
+                        &hex[..8],
+                        from.ip()
+                    );
                 }
                 if crate::devices::is_online(&hex) {
                     dial_next.remove(&hex); // 붙었다 = 백오프 초기화
@@ -294,12 +314,13 @@ pub(crate) fn spawn(
 
 /// 비콘 송신 대상 — 255.255.255.255 + 기본 경로 로컬 IP의 /24 브로드캐스트(있으면).
 fn beacon_targets() -> Vec<SocketAddr> {
-    let mut v = vec![SocketAddr::from(([255, 255, 255, 255], BEACON_PORT))];
+    let port = beacon_port();
+    let mut v = vec![SocketAddr::from(([255, 255, 255, 255], port))];
     if let Ok(probe) = UdpSocket::bind(("0.0.0.0", 0)) {
         if probe.connect(("8.8.8.8", 53)).is_ok() {
             if let Ok(SocketAddr::V4(local)) = probe.local_addr() {
                 let o = local.ip().octets();
-                v.push(SocketAddr::from(([o[0], o[1], o[2], 255], BEACON_PORT)));
+                v.push(SocketAddr::from(([o[0], o[1], o[2], 255], port)));
             }
         }
     }

@@ -714,6 +714,11 @@ unsafe fn read_once(
                 });
             }
             if let Some(e) = tiff_skipped.filter(|_| !png_read) {
+                // PNG를 기다리는 동안 내용이 바뀌었으면 PNG는 비어 돌아온다 — 그때는 TIFF도 청하지 않는다.
+                if send0_int(pb, b"changeCount\0") as u64 != seq {
+                    moved = true;
+                    break 'items;
+                }
                 let data = timed_data(e.item, e.ty, &e.name, slowest).unwrap_or_default();
                 reps.push(RawRep {
                     format: e.name.clone(),
@@ -930,35 +935,41 @@ pub(crate) fn set_sync_peers(on: bool) {
     SYNC_PEERS.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// 원격 데스크톱이 올린 **글**을 읽기 전에 동기화를 기다리는 상한(ms).
-const RDP_WAIT_TEXT_MS: u64 = 1200;
-/// 원격 데스크톱이 올린 **그림**을 읽기 전에 동기화를 기다리는 상한(ms) — 그림은 인코드·전송이 더 걸린다.
+/// 원격 데스크톱이 올린 **그림**을 읽기 전에 동기화를 기다리는 상한(ms) — 상대 기기의 인코드 · 전송 · 이쪽의
+/// 이력 등재까지 든다.
 const RDP_WAIT_IMAGE_MS: u64 = 4000;
 
-/// ★ 원격 데스크톱 앱이 올린 내용은 **동기화가 먼저 올 시간을 준다**(12-26 · T-111).
+/// ★ 원격 데스크톱 앱이 올린 **그림**은 동기화가 먼저 올 시간을 준다(12-26 · T-111).
 ///
-/// 맥에서 RDP로 붙은 Windows에서 복사하면 같은 내용이 두 길로 온다 — 원격 데스크톱 앱의 클립보드 공유
-/// (지연 제공 · 그림은 무압축)와 그 Windows의 이 프로그램이 보내는 동기화(압축 · 직결). 감시가 앞의 것을
-/// 바로 청하면 그림 한 장이 원격 채널을 건너오고 그동안 그 세션이 멎는다(12-26 신고 — 30초). 잠깐 기다리면
-/// 동기화로 받은 내용이 우리 손으로 게시되고(번호 = 우리가 쓴 것), 원격 채널로는 아무것도 청하지 않는다.
-/// 그 안에 동기화가 오지 않으면 종전처럼 읽는다 — 이력에 늦게 나타날 뿐 잃지 않는다.
+/// 맥에서 RDP로 붙은 Windows에서 그림을 복사하면 같은 그림이 두 길로 온다 — 원격 데스크톱 앱의 클립보드 공유
+/// (지연 제공 · 무압축)와 그 Windows의 이 프로그램이 보내는 동기화(PNG · 직결). 감시가 앞의 것을 바로 청하면
+/// 그림 한 장이 원격 채널을 건너오고 그동안 그 세션이 멎는다(12-26 신고 — 30초). 잠깐 기다리면 동기화로 받은
+/// 그림이 우리 손으로 게시되고(번호 = 우리가 쓴 것), 원격 채널로는 아무것도 청하지 않는다. 그 안에 오지 않으면
+/// 종전처럼 읽는다.
 ///
-/// 맥은 클립보드 주인을 알 수 없어 **맨 앞 앱**으로 본다 — 원격 데스크톱 창이 앞에 있을 때 맥에서 한
-/// 복사도 그만큼 늦게 읽힌다. 동기화 상대가 없으면 기다리지 않는다.
-fn rdp_wait_ms(peers: bool, front: Option<&str>, names: &[String]) -> u64 {
-    if !peers || !front.is_some_and(nclip_core::capture::is_remote_desktop_app) {
-        0
-    } else if names
-        .iter()
-        .any(|n| n == "public.png" || n == "public.tiff")
+/// ⚠️ 기다리는 동안 파스텔보드가 또 바뀌면(이어서 한 복사 · 우리 게시) 기다리던 그림은 읽지 못한다 — 그 그림은
+/// 동기화로만 온다(그 Windows에 이 프로그램이 없으면 이력에서 빠진다). 그래서 **그림만** 기다린다: 글은 원격
+/// 채널로 받아도 작고, 연달아 복사하는 일이 흔하다. 동기화 상대가 없으면 기다리지 않는다. 방금 동기화로 그림을
+/// 받았으면(동기화가 먼저 온 순서) 기다릴 것이 없다.
+///
+/// 맥은 클립보드 주인을 알 수 없어 **맨 앞 앱**으로 본다 — 원격 데스크톱 창이 앞에 있을 때 맥에서 한 그림
+/// 복사도 그만큼 늦게 읽힌다.
+fn rdp_wait_ms(peers: bool, just_received: bool, front: Option<&str>, names: &[String]) -> u64 {
+    if peers
+        && !just_received
+        && front.is_some_and(nclip_core::capture::is_remote_desktop_app)
+        && names
+            .iter()
+            .any(|n| n == "public.png" || n == "public.tiff")
     {
         RDP_WAIT_IMAGE_MS
     } else {
-        RDP_WAIT_TEXT_MS
+        0
     }
 }
 
-/// `ms`까지 기다린다 — 그 사이 번호가 **우리가 쓴 것**이 되면 바로 돌아온다(`true`).
+/// `ms`까지 기다린다 — 그 사이 번호가 **우리가 쓴 것**이 되면 바로 돌아온다(`true`). 우리가 썼다면 기다리던
+/// 내용은 이미 파스텔보드에 없다(동기화로 받은 것의 게시든 사용자가 고른 것이든).
 fn wait_for_own_write(ms: u64) -> bool {
     use std::sync::atomic::Ordering::Relaxed;
     let until = std::time::Instant::now() + std::time::Duration::from_millis(ms);
@@ -1024,13 +1035,25 @@ fn poll_loop(sink: &Sink) {
         //   앱이 그 뒤에 줄을 선다. 우리가 쓴 것은 양보·자리 잡기 없이 한 번만 읽는다([`SELF_CC`]).
         let mut own = own || yield_before_read(cc) == SELF_CC.load(Relaxed);
         if !own && SYNC_PEERS.load(Relaxed) {
-            let wait = rdp_wait_ms(true, frontmost_app().as_deref(), &type_names());
+            // SAFETY: 풀을 짝 맞춰 닫는다 — 감시 스레드에는 바깥 풀이 없다(창 목록 조회가 남기는 것을 여기서 거둔다).
+            let front = unsafe {
+                let pool = objc_autoreleasePoolPush();
+                let front = frontmost_app();
+                objc_autoreleasePoolPop(pool);
+                front
+            };
+            let wait = rdp_wait_ms(
+                true,
+                crate::watch::remote_image_recent(),
+                front.as_deref(),
+                &type_names(),
+            );
             if wait > 0 {
                 own = wait_for_own_write(wait);
                 diag(&format!(
-                    "원격 데스크톱이 올린 내용 — 동기화를 {wait}ms까지 기다림 → {}",
+                    "원격 데스크톱이 올린 그림 — 동기화를 {wait}ms까지 기다림 → {}",
                     if own {
-                        "동기화로 받은 것이 게시됨(원격 채널로 청하지 않음)"
+                        "그 사이 우리가 게시함(원격 채널로 청하지 않음)"
                     } else {
                         "오지 않아 읽음"
                     }
@@ -1188,26 +1211,30 @@ mod tests {
         );
     }
 
-    /// 원격 데스크톱이 올린 내용만, 동기화 상대가 있을 때만 기다린다 — 그림은 더 오래(12-26).
+    /// 원격 데스크톱이 올린 **그림**만, 동기화 상대가 있을 때만 기다린다(12-26).
     #[test]
-    fn rdp_wait_only_for_remote_desktop_with_peers() {
+    fn rdp_wait_only_for_remote_desktop_pictures_with_peers() {
         let text = vec![String::from("public.utf8-plain-text")];
         let pic = vec![String::from("public.tiff"), String::from("public.png")];
+        let w = |peers, recv, front, names: &[String]| rdp_wait_ms(peers, recv, front, names);
+        assert_eq!(w(true, false, Some("Windows App"), &pic), RDP_WAIT_IMAGE_MS);
         assert_eq!(
-            rdp_wait_ms(true, Some("Windows App"), &text),
-            RDP_WAIT_TEXT_MS
+            w(true, false, Some("Windows App"), &text),
+            0,
+            "글은 기다리지 않는다"
         );
         assert_eq!(
-            rdp_wait_ms(true, Some("Windows App"), &pic),
-            RDP_WAIT_IMAGE_MS
-        );
-        assert_eq!(
-            rdp_wait_ms(false, Some("Windows App"), &pic),
+            w(false, false, Some("Windows App"), &pic),
             0,
             "상대가 없으면 기다릴 것이 없다"
         );
-        assert_eq!(rdp_wait_ms(true, Some("Finder"), &pic), 0);
-        assert_eq!(rdp_wait_ms(true, None, &pic), 0);
+        assert_eq!(
+            w(true, true, Some("Windows App"), &pic),
+            0,
+            "동기화가 먼저 왔다"
+        );
+        assert_eq!(w(true, false, Some("Finder"), &pic), 0);
+        assert_eq!(w(true, false, None, &pic), 0);
     }
 
     /// 표현 묶음을 전용 파스텔보드에 올린다(시험은 [`test_pasteboard`]의 전용 이름을 쓴다 — 시스템 클립보드 아님).

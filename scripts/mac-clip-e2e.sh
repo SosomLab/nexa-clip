@@ -7,7 +7,7 @@
 #     ② 그때 감시는 나머지 타입을 청하지 않는다(버릴 내용을 받아 오지 않는다)
 #     ③ 섞인 스냅숏이 이력에 들어가지 않고, 고른 항목이 맨 위로 올라간다
 #     ④ 다른 프로세스의 보통 복사는 그대로 잡힌다  ⑤ 방해가 없으면 지연 제공 내용도 온전히 잡힌다
-#     ⑥ 순차 붙여넣기가 화면 스레드를 잡지 않는다  ⑦ 종료
+#     ⑥ 순차 붙여넣기가 화면 스레드를 잡지 않는다  ⑦ 큰 그림(4K)을 복사해도 화면 스레드가 멈추지 않는다  ⑧ 종료
 # 쓰는 법: scripts/mac-clip-e2e.sh [실행 파일(기본 target/debug/nexa-clip)] — 먼저 `cargo build -p nexa-clip`. clang 필요.
 # 종료 코드 = 실패 수(0 = 전부 통과).
 
@@ -38,13 +38,14 @@ CMDS=(
   "shell.sleep:4500" "clip.dump:$D/1.txt"
   "shell.sleep:3000" "clip.dump:$D/2.txt"              # 그 사이 스크립트가 charlie를 보통 복사로 올린다
   "shell.sleep:4000" "clip.dump:$D/3.txt"              # 그 사이 스크립트가 delta를 지연 제공으로 올린다(방해 없음)
-  "clip.stack:2" "shell.sleep:1500" "shell.quit"
+  "clip.stack:2" "shell.sleep:1500" "clip.dump:$D/4.txt"
+  "shell.sleep:4000" "clip.dump:$D/5.txt" "shell.quit" # 그 사이 스크립트가 4K 그림(PNG+TIFF)을 올린다
 )
 JOINED="$(IFS=,; echo "${CMDS[*]}")"
 
 echo "▶ mac 복사·붙여넣기 시험 — $BIN --profile $PROFILE tray · 파스텔보드 $PB · 기록 $D"
 "$TOOL" write "$PB" "seed"                              # 시작 기준선(감시는 시작 시점 내용을 새 복사로 보지 않는다)
-"$TOOL" watch "$PB" 40 >"$D/changes.log" &
+"$TOOL" watch "$PB" 50 >"$D/changes.log" &
 WATCH=$!
 NEXA_CLIP_TEST_PASTEBOARD="$PB" NEXA_CLIP_DIAG=1 NEXA_CLIP_STARTUP_CMD="$JOINED" \
   "$BIN" --profile "$PROFILE" tray >"$D/console.log" 2>&1 &
@@ -59,6 +60,9 @@ waitfor test -f "$D/1.txt"; waitfor test -f "$D/1.txt"
 # 3막 — 둘째 덤프가 나오면 0.4초 늦게 주는 주인(아무도 방해하지 않는다).
 waitfor test -f "$D/2.txt"
 "$TOOL" owner "$PB" 0.4 5 "delta" >"$D/owner2.log" &
+# 4막 — 순차 붙여넣기가 끝나면 4K 그림.
+waitfor test -f "$D/4.txt"
+"$TOOL" png "$PB" 3840 2160
 for _ in $(seq 45); do kill -0 "$PID" 2>/dev/null || break; sleep 1; done
 if kill -0 "$PID" 2>/dev/null; then kill "$PID"; bad "45초 안에 끝나지 않음(shell.quit 미도달)"; fi
 wait "$PID"; RC=$?
@@ -98,10 +102,15 @@ N2=$(grep -c '^ask ' "$D/owner2.log")
 UI=$(grep -m1 "순차 붙여넣기 요청: 화면 스레드" "$D/console.log" | sed -E 's/.*화면 스레드 ([0-9]+)ms.*/\1/')
 grep -q "순차 붙여넣기: 2/2개" "$D/console.log" && [ -n "$UI" ] && [ "$UI" -lt 50 ] && grep -q "붙여넣기 키: 보내지 않음" "$D/console.log" \
   && ok "⑥ 순차 붙여넣기 2/2 · 화면 스레드 ${UI}ms · 키 미전송" || bad "⑥ 화면 스레드 '${UI}'ms · $(grep -c '순차 붙여넣기: 2/2개' "$D/console.log")"
-# ⑦ 종료 · 명령 수 · 모르는 명령 0 · 패닉 0
+# ⑦ 큰 그림 — 이력에 그림으로 들어가고(TIFF는 청하지 않는다) 화면 스레드를 200ms 넘게 잡지 않는다
+SLOW=$(grep -c "느린 캡처 처리" "$D/console.log")
+[ "$(val 5.txt 0)" = "[이미지] 3840×2160" ] && [ "$SLOW" -eq 0 ] && ! grep -q "가장 느린 형식 public.tiff" "$D/console.log" \
+  && ok "⑦ 4K 그림이 잡힘 · 화면 스레드 멈춤(200ms 이상) 0회 · TIFF 미요청" \
+  || bad "⑦ 0=$(val 5.txt 0) · 느린 캡처 처리 ${SLOW}회: $(grep -m1 '느린 캡처 처리' "$D/console.log" | cut -c1-80)"
+# ⑧ 종료 · 명령 수 · 모르는 명령 0 · 패닉 0
 NCMD=$(grep -c '기동 명령:' "$D/console.log"); NUNK=$(grep -c -E '모름|모르는|무시|panicked' "$D/console.log")
 [ "$RC" -eq 0 ] && [ "$NCMD" -eq "${#CMDS[@]}" ] && [ "$NUNK" -eq 0 ] \
-  && ok "⑦ exit 0 · 기동 명령 ${NCMD}/${#CMDS[@]} · 모르는 명령·패닉 0" || bad "⑦ exit=$RC · 기동 명령 $NCMD/${#CMDS[@]} · 모름·패닉 $NUNK"
+  && ok "⑧ exit 0 · 기동 명령 ${NCMD}/${#CMDS[@]} · 모르는 명령·패닉 0" || bad "⑧ exit=$RC · 기동 명령 $NCMD/${#CMDS[@]} · 모름·패닉 $NUNK"
 
 echo "결과: 통과 $PASS · 실패 $FAIL · 기록 = $D"
 [ "$FAIL" -eq 0 ] || { grep -E "diag|고르기|재적재|이력:|순차" "$D/console.log" | tail -40; cat "$D/owner1.log" "$D/changes.log"; }

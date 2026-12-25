@@ -543,6 +543,8 @@ pub(crate) fn run_peer(
                                                 crate::tray_cmd::ShellEvent::SyncItem {
                                                     from: peer_name.clone(),
                                                     summary: crate::syncitem::describe(&parts),
+                                                    // 섬네일은 여기(동기화 스레드)서 만든다 — 화면 스레드가 기다리지 않게.
+                                                    pre: crate::tray_cmd::pre_thumb(&reps),
                                                     reps,
                                                     skip_hash,
                                                 },
