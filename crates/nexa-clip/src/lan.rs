@@ -193,9 +193,10 @@ pub(crate) fn spawn(
     let _ = std::thread::Builder::new()
         .name("nclip-lan-beacon".into())
         .spawn(move || {
-            let my_beacon = encode_beacon(&tags[1], &me_hex, port); // [1] = 오늘
-                                                                    // 송신 대상: 제한 브로드캐스트 + 기본 경로 인터페이스의 /24 지향 브로드캐스트
-                                                                    //   (가상 어댑터가 여럿이면 255.255.255.255가 엉뚱한 곳으로만 나가는 일이 있다).
+            // [1] = 오늘
+            let my_beacon = encode_beacon(&tags[1], &me_hex, port);
+            // 송신 대상: 제한 브로드캐스트 + 기본 경로 인터페이스의 /24 지향 브로드캐스트
+            //   (가상 어댑터가 여럿이면 255.255.255.255가 엉뚱한 곳으로만 나가는 일이 있다).
             let targets = beacon_targets();
             let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
             let mut last_send = Instant::now() - BEACON_EVERY;

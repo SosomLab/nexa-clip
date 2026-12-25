@@ -109,19 +109,38 @@ impl CapQueue {
     }
 }
 
+/// 셸이 꺼내 가는 줄 — 준비 스레드가 섬네일을 붙여 넣는다.
 static QUEUE: Mutex<Option<CapQueue>> = Mutex::new(None);
+/// ★ 감시 스레드가 넣는 줄(12-26) — 준비 스레드(`tray_cmd`의 `nclip-prep`)가 꺼내 섬네일을 만든 뒤 [`QUEUE`]로
+/// 옮긴다. 감시 스레드는 넣기만 하고 바로 돌아간다 — 섬네일 디코드를 기다리면 그 사이의 복사를 놓친다
+/// (macOS는 번호를 폴링한다 · 재현: 그림 → 0.7초 → 글 → 0.7초 → 글에서 가운데 글이 빠졌다). 상한은 같다.
+static INBOX: Mutex<Option<CapQueue>> = Mutex::new(None);
 
-fn with<T>(f: impl FnOnce(&mut CapQueue) -> T) -> Option<T> {
-    let mut g = QUEUE.lock().ok()?;
+fn with_q<T>(q: &Mutex<Option<CapQueue>>, f: impl FnOnce(&mut CapQueue) -> T) -> Option<T> {
+    let mut g = q.lock().ok()?;
     Some(f(g.get_or_insert_with(CapQueue::default)))
 }
 
-/// 감시 스레드: 스냅숏(과 미리 만든 섬네일)을 줄에 넣는다. 반환 = 셸을 깨워야 하는가.
+fn with<T>(f: impl FnOnce(&mut CapQueue) -> T) -> Option<T> {
+    with_q(&QUEUE, f)
+}
+
+/// 감시 스레드: 스냅숏을 받는 줄에 넣는다. 반환 = 준비 스레드를 깨워야 하는가.
+pub(crate) fn inbox_push(snap: ClipSnapshot) -> bool {
+    with_q(&INBOX, |q| q.push_with(snap, None)).unwrap_or(false)
+}
+
+/// 준비 스레드: 받는 줄에서 하나 꺼낸다.
+pub(crate) fn inbox_pop() -> Option<Box<ClipSnapshot>> {
+    with_q(&INBOX, CapQueue::pop_with).flatten().map(|(s, _)| s)
+}
+
+/// 준비 스레드: 스냅숏(과 미리 만든 섬네일)을 줄에 넣는다. 반환 = 셸을 깨워야 하는가.
 pub(crate) fn push(snap: ClipSnapshot, pre: PreThumb) -> bool {
     with(|q| q.push_with(snap, pre)).unwrap_or(false)
 }
 
-/// 감시 스레드: 줄의 맨 뒤와 같은 내용인가(그렇다면 섬네일을 만들 필요가 없다).
+/// 준비 스레드: 줄의 맨 뒤와 같은 내용인가(그렇다면 섬네일을 만들 필요가 없다).
 pub(crate) fn is_back_same(snap: &ClipSnapshot) -> bool {
     with(|q| q.is_back_same(snap)).unwrap_or(false)
 }
@@ -133,7 +152,9 @@ pub(crate) fn pop() -> Option<(Box<ClipSnapshot>, PreThumb)> {
 
 /// 셸: (버린 개수, 합친 개수) — 로그용.
 pub(crate) fn take_counts() -> (u64, u64) {
-    with(CapQueue::take_counts).unwrap_or((0, 0))
+    let (d1, m1) = with(CapQueue::take_counts).unwrap_or((0, 0));
+    let (d2, m2) = with_q(&INBOX, CapQueue::take_counts).unwrap_or((0, 0));
+    (d1 + d2, m1 + m2)
 }
 
 #[cfg(test)]

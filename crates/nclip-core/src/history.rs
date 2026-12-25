@@ -646,6 +646,22 @@ impl History {
         thumb: Option<(u32, u32, Vec<u8>)>,
         now_ms: u64,
     ) -> Pushed {
+        // ⓪ 맨 앞 항목을 고른 게시의 되읽기(12-26) — 내용이 그대로면 **아무것도 갈지 않는다**.
+        //   종전에는 아래 ①이 "같은 바이트의 다음 장면"으로 보고 항목을 통째로 갈았다(Replaced) — 셸이 그때마다
+        //   본문을 다시 해시·봉인해 저장했다. 가장 최근 항목을 골라 붙여넣는 것이 가장 흔한 붙여넣기인데,
+        //   큰 항목이면 그 저장이 화면 스레드를 멈췄다(mac 실측 · 24MB 한 건 275ms). 기대한 에코가 맨 앞
+        //   항목의 것이고 바이트까지 같을 때만 — 남의 재게시(다음 장면 판정)는 건드리지 않는다.
+        if let Some(front) = self.items.front_mut() {
+            if self.pending_echo == Some(front.fingerprint)
+                && front.is_loaded()
+                && same_content(&front.reps, &snap.reps)
+            {
+                self.pending_echo = None;
+                front.copies += 1;
+                front.scene_ms = 0; // 승격 = 확정된 내용(①b와 같다).
+                return Pushed::Promoted;
+            }
+        }
         // ① 맨 위의 다음 장면인가(재게시 · 부분→완본) — 교체.
         if let Some(front) = self.items.front() {
             if is_next_scene(front, &snap, now_ms) {
@@ -1414,5 +1430,55 @@ mod residency_tests {
         assert!(h.get_by_id(1).unwrap().reps[0].data.is_empty());
         assert_eq!(h.get_by_id(2).unwrap().reps[0].data.len(), big);
         assert_eq!(h.get_by_id(3).unwrap().reps[0].data.len(), big);
+    }
+    /// ★ 맨 앞 항목을 고른 게시의 되읽기는 항목을 갈지 않는다(12-26) — 저장소 재기록이 따라붙지 않게.
+    #[test]
+    fn echo_of_front_item_promotes_without_replacing() {
+        let rep = |f: &str, d: &[u8]| RawRep {
+            format: f.into(),
+            data: d.to_vec(),
+        };
+        let snap = |reps: Vec<RawRep>| ClipSnapshot {
+            reps,
+            source_app: Some("app".into()),
+            concealed: false,
+            seq: 0,
+        };
+        let mut h = History::new(10);
+        let body = vec![
+            rep("public.utf8-plain-text", b"hello"),
+            rep("public.html", b"<b>hello</b>"),
+        ];
+        assert_eq!(
+            h.push_owned_at(
+                snap(body.clone()),
+                ClipKind::Text,
+                "hello".into(),
+                None,
+                1_000
+            ),
+            Pushed::New
+        );
+        let id = h.get(0).map(|it| it.id);
+        // 고른 뒤 같은 내용이 되읽힌다 — 종전에는 Replaced(셸이 통째로 다시 저장).
+        h.expect_echo(0);
+        assert_eq!(
+            h.push_owned_at(
+                snap(body.clone()),
+                ClipKind::Text,
+                "hello".into(),
+                None,
+                1_500
+            ),
+            Pushed::Promoted
+        );
+        assert_eq!(h.len(), 1);
+        assert_eq!(h.get(0).map(|it| it.id), id);
+        assert!(!h.echo_pending(), "기대한 에코는 소비됐다");
+        // 에코를 기대하지 않은 같은 바이트 재게시는 종전 그대로(다음 장면 = 교체).
+        assert_eq!(
+            h.push_owned_at(snap(body), ClipKind::Text, "hello".into(), None, 1_600),
+            Pushed::Replaced
+        );
     }
 }

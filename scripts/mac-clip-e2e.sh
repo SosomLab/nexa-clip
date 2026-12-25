@@ -7,7 +7,9 @@
 #     ② 그때 감시는 나머지 타입을 청하지 않는다(버릴 내용을 받아 오지 않는다)
 #     ③ 섞인 스냅숏이 이력에 들어가지 않고, 고른 항목이 맨 위로 올라간다
 #     ④ 다른 프로세스의 보통 복사는 그대로 잡힌다  ⑤ 방해가 없으면 지연 제공 내용도 온전히 잡힌다
-#     ⑥ 순차 붙여넣기가 화면 스레드를 잡지 않는다  ⑦ 큰 그림(4K)을 복사해도 화면 스레드가 멈추지 않는다  ⑧ 종료
+#     ⑥ 순차 붙여넣기가 화면 스레드를 잡지 않는다  ⑦ 큰 그림(4K)을 복사해도 화면 스레드가 멈추지 않는다
+#     ⑧ 가장 최근 항목을 골라 붙여도 그 항목을 다시 저장하지 않는다
+#     ⑨ 그림을 복사한 직후 이어진 복사 두 건이 하나도 빠지지 않는다  ⑩ 종료
 # 쓰는 법: scripts/mac-clip-e2e.sh [실행 파일(기본 target/debug/nexa-clip)] — 먼저 `cargo build -p nexa-clip`. clang 필요.
 # 종료 코드 = 실패 수(0 = 전부 통과).
 
@@ -39,7 +41,9 @@ CMDS=(
   "shell.sleep:3000" "clip.dump:$D/2.txt"              # 그 사이 스크립트가 charlie를 보통 복사로 올린다
   "shell.sleep:4000" "clip.dump:$D/3.txt"              # 그 사이 스크립트가 delta를 지연 제공으로 올린다(방해 없음)
   "clip.stack:2" "shell.sleep:1500" "clip.dump:$D/4.txt"
-  "shell.sleep:4000" "clip.dump:$D/5.txt" "shell.quit" # 그 사이 스크립트가 4K 그림(PNG+TIFF)을 올린다
+  "shell.sleep:4000" "clip.dump:$D/5.txt"              # 그 사이 스크립트가 4K 그림(PNG+TIFF)을 올린다
+  "clip.pick:0" "shell.sleep:1500" "clip.dump:$D/6.txt"   # 방금 그 그림(맨 앞)을 고른다
+  "shell.sleep:7000" "clip.dump:$D/7.txt" "shell.quit"  # 그 사이 스크립트가 다른 그림 → 0.7초 → 글 → 0.7초 → 글
 )
 JOINED="$(IFS=,; echo "${CMDS[*]}")"
 
@@ -63,8 +67,11 @@ waitfor test -f "$D/2.txt"
 # 4막 — 순차 붙여넣기가 끝나면 4K 그림.
 waitfor test -f "$D/4.txt"
 "$TOOL" png "$PB" 3840 2160
-for _ in $(seq 45); do kill -0 "$PID" 2>/dev/null || break; sleep 1; done
-if kill -0 "$PID" 2>/dev/null; then kill "$PID"; bad "45초 안에 끝나지 않음(shell.quit 미도달)"; fi
+# 5막 — 맨 앞 고르기가 끝나면 다른 그림 바로 뒤에 글 두 건(감시가 그림에 붙들려 있으면 가운데 글을 놓친다).
+waitfor test -f "$D/6.txt"
+"$TOOL" png "$PB" 3840 2400; sleep 0.7; "$TOOL" write "$PB" "xray"; sleep 0.7; "$TOOL" write "$PB" "yankee"
+for _ in $(seq 55); do kill -0 "$PID" 2>/dev/null || break; sleep 1; done
+if kill -0 "$PID" 2>/dev/null; then kill "$PID"; bad "55초 안에 끝나지 않음(shell.quit 미도달)"; fi
 wait "$PID"; RC=$?
 kill "$WATCH" 2>/dev/null; wait 2>/dev/null
 "$TOOL" release "$PB"
@@ -107,10 +114,23 @@ SLOW=$(grep -c "느린 캡처 처리" "$D/console.log")
 [ "$(val 5.txt 0)" = "[이미지] 3840×2160" ] && [ "$SLOW" -eq 0 ] && ! grep -q "가장 느린 형식 public.tiff" "$D/console.log" \
   && ok "⑦ 4K 그림이 잡힘 · 화면 스레드 멈춤(200ms 이상) 0회 · TIFF 미요청" \
   || bad "⑦ 0=$(val 5.txt 0) · 느린 캡처 처리 ${SLOW}회: $(grep -m1 '느린 캡처 처리' "$D/console.log" | cut -c1-80)"
-# ⑧ 종료 · 명령 수 · 모르는 명령 0 · 패닉 0
+# ⑧ 맨 앞 항목을 고른 게시의 되읽기 — 승격일 뿐 교체(통째 재저장)가 아니다
+PICK0=$(grep -n -m1 "고르기: 0번" "$D/console.log" | cut -d: -f1)
+AFTER=$(tail -n "+${PICK0:-1}" "$D/console.log")
+[ -n "$PICK0" ] && grep -q '이력: Promoted — "\[이미지\] 3840×2160"' <<<"$AFTER" && ! grep -q "이력: Replaced" <<<"$AFTER" \
+  && [ "$(val 6.txt rows)" = "$(val 5.txt rows)" ] && [ "$(val 6.txt 0)" = "[이미지] 3840×2160" ] \
+  && ok "⑧ 맨 앞 항목을 골라도 교체 없음(Promoted · 이력 $(val 6.txt rows)개 그대로)" \
+  || bad "⑧ $(grep -E '이력: (Promoted|Replaced|New)' <<<"$AFTER" | tail -2 | tr '\n' ' ') rows $(val 5.txt rows)→$(val 6.txt rows)"
+# ⑨ 그림 직후 이어진 복사 — 셋 다 순서대로 남는다
+R6=$(val 6.txt rows)
+[ -n "$R6" ] && [ "$(val 7.txt rows)" = "$((R6+3))" ] && [ "$(val 7.txt 0)" = "yankee" ] && [ "$(val 7.txt 1)" = "xray" ] \
+  && [ "$(val 7.txt 2)" = "[이미지] 3840×2400" ] \
+  && ok "⑨ 그림 → 0.7초 → 글 → 0.7초 → 글 = 셋 다 순서대로 남음" \
+  || bad "⑨ rows ${R6}→$(val 7.txt rows)(기대 +3) · 0=$(val 7.txt 0) 1=$(val 7.txt 1) 2=$(val 7.txt 2)"
+# ⑩ 종료 · 명령 수 · 모르는 명령 0 · 패닉 0
 NCMD=$(grep -c '기동 명령:' "$D/console.log"); NUNK=$(grep -c -E '모름|모르는|무시|panicked' "$D/console.log")
 [ "$RC" -eq 0 ] && [ "$NCMD" -eq "${#CMDS[@]}" ] && [ "$NUNK" -eq 0 ] \
-  && ok "⑧ exit 0 · 기동 명령 ${NCMD}/${#CMDS[@]} · 모르는 명령·패닉 0" || bad "⑧ exit=$RC · 기동 명령 $NCMD/${#CMDS[@]} · 모름·패닉 $NUNK"
+  && ok "⑩ exit 0 · 기동 명령 ${NCMD}/${#CMDS[@]} · 모르는 명령·패닉 0" || bad "⑩ exit=$RC · 기동 명령 $NCMD/${#CMDS[@]} · 모름·패닉 $NUNK"
 
 echo "결과: 통과 $PASS · 실패 $FAIL · 기록 = $D"
 [ "$FAIL" -eq 0 ] || { grep -E "diag|고르기|재적재|이력:|순차" "$D/console.log" | tail -40; cat "$D/owner1.log" "$D/changes.log"; }
