@@ -10,9 +10,8 @@
 /// 조용히 사라졌다. mac은 감시 읽기와 같은 잠금이라 UI 스레드가 그 끝을 기다리기도 했다. 연달아 부르면
 /// **마지막 글만** 올린다(낡은 쓰기는 버린다 · DR-41). 끝내 못 올리면 콘솔에 알린다.
 pub(crate) fn set_text(text: &str) {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static GEN: AtomicU64 = AtomicU64::new(0);
-    let mine = GEN.fetch_add(1, Ordering::SeqCst) + 1;
+    use std::sync::atomic::Ordering;
+    let mine = WRITE_GEN.fetch_add(1, Ordering::SeqCst) + 1;
     let reps = nclip_plat::clipboard::plain_text_reps(text);
     let job = reps.clone();
     let spawned = std::thread::Builder::new()
@@ -20,7 +19,7 @@ pub(crate) fn set_text(text: &str) {
         .spawn(move || {
             let mut last = String::new();
             for attempt in 0..SET_TRIES {
-                if GEN.load(Ordering::SeqCst) != mine {
+                if WRITE_GEN.load(Ordering::SeqCst) != mine {
                     return;
                 }
                 match nclip_plat::clipboard::set_reps(&job) {
@@ -38,6 +37,11 @@ pub(crate) fn set_text(text: &str) {
         let _ = nclip_plat::clipboard::set_reps(&reps);
     }
 }
+
+/// ★ 이 앱이 청한 클립보드 쓰기의 순번(12-25) — 입력란 복사([`set_text`])와 항목 게시(`tray_cmd::publish_async`)가
+/// **함께** 올린다. 재시도 중이던 낡은 쓰기가 그 뒤에 청한 쓰기를 덮지 않게, 각자 자기 순번이 최신일 때만 쓴다
+/// (사용자가 고른 항목의 게시만 예외 — 버리지 않는다).
+pub(crate) static WRITE_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// 입력란 복사·잘라내기의 쓰기 시도 횟수와 간격 — 합쳐 약 1.5초(시도마다 Windows 열기 재시도 140ms가 더 든다).
 const SET_TRIES: u32 = 8;

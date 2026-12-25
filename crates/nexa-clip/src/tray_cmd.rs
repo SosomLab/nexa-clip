@@ -752,8 +752,9 @@ fn publish_async(
     user: bool,
     done: impl FnOnce(Result<usize, String>) + Send + 'static,
 ) {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static GEN: AtomicU64 = AtomicU64::new(0);
+    use std::sync::atomic::Ordering;
+    // 순번은 입력란 복사와 함께 쓴다 — 재시도 중이던 입력란 쓰기가 방금 고른 항목을 덮지 않게.
+    use crate::cliptext::WRITE_GEN as GEN;
     static ORDER: std::sync::Mutex<()> = std::sync::Mutex::new(());
     static USER_TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
