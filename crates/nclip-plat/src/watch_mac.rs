@@ -981,11 +981,13 @@ fn rescue_loop(sink: &dyn Fn(ClipSnapshot)) {
             continue;
         }
         let t0 = std::time::Instant::now();
-        match pbread_child(RESCUE_READ_MS) {
-            Some(snap)
-                if (snap.concealed || !snap.reps.is_empty())
-                    && READ_SEQ.load(Relaxed) == reading =>
-            {
+        let got = pbread_child(RESCUE_READ_MS, cc);
+        // 그 사이 감시가 풀려났다 — 감시가 직접 읽는다(넘기면 같은 내용이 두 번 간다).
+        if READ_SEQ.load(Relaxed) != reading {
+            continue;
+        }
+        match got {
+            Some(snap) if snap.concealed || !snap.reps.is_empty() => {
                 eprintln!(
                     "[diag {}] 클립보드 감시: 주인 앱이 답하지 않는 읽기(seq {reading})에 붙들린 사이 바뀐 내용(seq {})을 따로 읽음 · {}ms · 표현 {}개",
                     crate::host::now_hms(),
@@ -996,11 +998,20 @@ fn rescue_loop(sink: &dyn Fn(ClipSnapshot)) {
                 RESCUED_SEQ.store(snap.seq, Relaxed);
                 sink(snap);
             }
-            // 그 사이 감시가 풀려났다 — 감시가 직접 읽는다(넘기면 같은 내용이 두 번 간다).
-            Some(_) => {}
+            // ★ 비어 있다(누가 클립보드를 비웠다 · 비밀번호 앱의 자동 비우기 등) — 넘길 것이 없다. 이 번호는
+            //   다시 읽지 않는다: 적어 두지 않으면 감시가 풀려날 때까지 자식을 쉬지 않고 다시 띄운다
+            //   (협업 세션 재현: 12초 주인 → 비우기 → 9초 동안 42회).
+            Some(snap) => {
+                eprintln!(
+                    "[diag {}] 클립보드 감시: 붙들린 사이 바뀐 내용(seq {})을 따로 읽었으나 비어 있음 — 다음 변화를 기다림",
+                    crate::host::now_hms(),
+                    snap.seq
+                );
+                failed = cc;
+            }
             None => {
                 eprintln!(
-                    "[diag {}] 클립보드 감시: 붙들린 사이 바뀐 내용(seq {cc})을 따로 읽지 못함({}ms) — 감시가 풀려나면 읽음",
+                    "[diag {}] 클립보드 감시: 붙들린 사이 바뀐 내용(seq {cc})을 따로 읽지 못함({}ms) — 다음 변화나 감시가 풀려나기를 기다림",
                     crate::host::now_hms(),
                     t0.elapsed().as_millis()
                 );
@@ -1010,8 +1021,10 @@ fn rescue_loop(sink: &dyn Fn(ClipSnapshot)) {
     }
 }
 
-/// 우리 실행 파일을 `pbread`로 띄워 지금 파스텔보드를 읽어 온다. `ms` 안에 못 끝내면 끊고 `None`.
-fn pbread_child(ms: u64) -> Option<ClipSnapshot> {
+/// 우리 실행 파일을 `pbread`로 띄워 지금 파스텔보드를 읽어 온다. `ms` 안에 못 끝내거나 그 사이 번호가
+/// `cc`에서 또 바뀌면(읽던 것은 이미 낡았다 — 새 내용의 주인도 답하지 않는 경우에 다음 복사를 붙들지 않게)
+/// 끊고 `None`.
+fn pbread_child(ms: u64, cc: u64) -> Option<ClipSnapshot> {
     use std::io::Read;
     let exe = std::env::current_exe().ok()?;
     let mut child = std::process::Command::new(exe)
@@ -1030,10 +1043,24 @@ fn pbread_child(ms: u64) -> Option<ClipSnapshot> {
             let _ = out.read_to_end(&mut buf);
             let _ = tx.send(buf);
         });
-    let got = match reader {
-        Ok(_) => rx.recv_timeout(std::time::Duration::from_millis(ms)).ok(),
-        Err(_) => None,
-    };
+    let until = std::time::Instant::now() + std::time::Duration::from_millis(ms);
+    let mut got = None;
+    if reader.is_ok() {
+        loop {
+            match rx.recv_timeout(std::time::Duration::from_millis(100)) {
+                Ok(buf) => {
+                    got = Some(buf);
+                    break;
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    if std::time::Instant::now() >= until || change_count() != cc {
+                        break;
+                    }
+                }
+            }
+        }
+    }
     if got.is_none() {
         let _ = child.kill();
     }

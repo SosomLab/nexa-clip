@@ -77,6 +77,7 @@ waitfor test -f "$D/7.txt"
 "$TOOL" owner "$PB" 30 40 "hung" >"$D/owner3.log" &
 HUNG=$!
 sleep 2; "$TOOL" write "$PB" "mike"; sleep 2.5; "$TOOL" write "$PB" "november"
+sleep 1.5; "$TOOL" clear "$PB"      # 비우기 — 따로 읽어도 넘길 것이 없다(자식을 거듭 띄우면 안 된다)
 for _ in $(seq 65); do kill -0 "$PID" 2>/dev/null || break; sleep 1; done
 if kill -0 "$PID" 2>/dev/null; then kill "$PID"; bad "65초 안에 끝나지 않음(shell.quit 미도달)"; fi
 wait "$PID"; RC=$?
@@ -135,11 +136,12 @@ R6=$(val 6.txt rows)
   && ok "⑨ 그림 → 0.7초 → 글 → 0.7초 → 글 = 셋 다 순서대로 남음" \
   || bad "⑨ rows ${R6}→$(val 7.txt rows)(기대 +3) · 0=$(val 7.txt 0) 1=$(val 7.txt 1) 2=$(val 7.txt 2)"
 # ⑩ 답하지 않는 주인 — 그 뒤의 복사 두 건을 따로 읽어 잡는다(주인의 내용은 못 읽었으니 없다 · 주인에게는 청 1개뿐)
+NEMPTY=$(grep -c '따로 읽었으나 비어 있음' "$D/console.log")
 R7=$(val 7.txt rows); NRES=$(grep -c '바뀐 내용(seq [0-9]*)을 따로 읽음' "$D/console.log")
 [ -n "$R7" ] && [ "$(val 8.txt rows)" = "$((R7+2))" ] && [ "$(val 8.txt 0)" = "november" ] && [ "$(val 8.txt 1)" = "mike" ] \
-  && [ "$NRES" -ge 2 ] && [ "$(grep -c '^ask ' "$D/owner3.log")" -eq 1 ] \
-  && ok "⑩ 30초째 답하지 않는 주인 뒤의 복사 두 건이 잡힘(따로 읽음 ${NRES}회 · 주인에게 청 1개)" \
-  || bad "⑩ rows ${R7}→$(val 8.txt rows)(기대 +2) · 0=$(val 8.txt 0) 1=$(val 8.txt 1) · 따로 읽음 ${NRES}회 · 청 $(grep -c '^ask ' "$D/owner3.log")"
+  && [ "$NRES" -ge 2 ] && [ "$(grep -c '^ask ' "$D/owner3.log")" -eq 1 ] && [ "$NEMPTY" -eq 1 ] \
+  && ok "⑩ 30초째 답하지 않는 주인 뒤의 복사 두 건이 잡힘(따로 읽음 ${NRES}회 · 주인에게 청 1개 · 비운 뒤 다시 읽기 ${NEMPTY}회뿐)" \
+  || bad "⑩ rows ${R7}→$(val 8.txt rows)(기대 +2) · 0=$(val 8.txt 0) 1=$(val 8.txt 1) · 따로 읽음 ${NRES}회 · 청 $(grep -c '^ask ' "$D/owner3.log") · 비어 있음 ${NEMPTY}회(기대 1)"
 # ⑪ 종료 · 명령 수 · 모르는 명령 0 · 패닉 0
 NCMD=$(grep -c '기동 명령:' "$D/console.log"); NUNK=$(grep -c -E '모름|모르는|무시|panicked' "$D/console.log")
 [ "$RC" -eq 0 ] && [ "$NCMD" -eq "${#CMDS[@]}" ] && [ "$NUNK" -eq 0 ] \

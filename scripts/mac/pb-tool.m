@@ -45,6 +45,8 @@ int main(int argc, char **argv) {
             printf("offered %ld %s\n", (long)pb.changeCount, hms().UTF8String);
             fflush(stdout);
             [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:atof(argv[4])]];
+        } else if ([mode isEqualToString:@"clear"]) {
+            [pb clearContents];   // 비우기만 — 표현 0개(비밀번호 앱의 자동 비우기 등)
         } else if ([mode isEqualToString:@"write"] && argc >= 4) {
             [pb clearContents];
             [pb setData:[@(argv[3]) dataUsingEncoding:NSUTF8StringEncoding] forType:@"public.utf8-plain-text"];
