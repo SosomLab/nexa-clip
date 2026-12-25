@@ -313,7 +313,12 @@ const SLOW_READ_MS: u128 = 300;
 
 /// 읽기 한 번의 소요 시간 줄(12-25 · `watch_win::report_read`와 같은 규약) — 평소에는 진단일 때만,
 /// 느리면 항상 stderr로(`adv.log`가 켜져 있으면 `diag.log`에 남는다).
-fn report_read(waited_ms: u128, read_ms: u128, snap: &ClipSnapshot, slowest: Option<(String, u128)>) {
+fn report_read(
+    waited_ms: u128,
+    read_ms: u128,
+    snap: &ClipSnapshot,
+    slowest: Option<(String, u128)>,
+) {
     let slow = waited_ms + read_ms >= SLOW_READ_MS;
     if !slow && std::env::var_os("NEXA_CLIP_DIAG").is_none() {
         return;
@@ -763,7 +768,11 @@ mod tests {
     #[test]
     fn repeat_hold_backs_off_after_second_repeat() {
         assert_eq!(repeat_hold_ms(0), 0);
-        assert_eq!(repeat_hold_ms(1), 0, "같은 것을 한 번 더 복사한 것은 기다리지 않는다");
+        assert_eq!(
+            repeat_hold_ms(1),
+            0,
+            "같은 것을 한 번 더 복사한 것은 기다리지 않는다"
+        );
         assert_eq!(repeat_hold_ms(2), 500);
         assert_eq!(repeat_hold_ms(3), 1000);
         assert_eq!(repeat_hold_ms(4), 2000);

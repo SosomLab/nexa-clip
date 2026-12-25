@@ -497,7 +497,12 @@ const SLOW_READ_MS: u128 = 300;
 
 /// 읽기 한 번의 소요 시간 줄(12-25) — 평소에는 진단(`NEXA_CLIP_DIAG`)일 때만, 느리면 항상 stderr로
 /// (`adv.log`가 켜져 있으면 `diag.log`에 남는다). 원격 세션에서 "누가 얼마나 쥐었나"를 수치로 본다.
-fn report_read(waited_ms: u128, hold_ms: u128, snap: &ClipSnapshot, slowest: Option<(String, u128)>) {
+fn report_read(
+    waited_ms: u128,
+    hold_ms: u128,
+    snap: &ClipSnapshot,
+    slowest: Option<(String, u128)>,
+) {
     let slow = waited_ms + hold_ms >= SLOW_READ_MS;
     if !slow && std::env::var_os("NEXA_CLIP_DIAG").is_none() {
         return;
