@@ -730,12 +730,16 @@ fn log_evictions(c: nclip_core::history::EvictCounts, left: usize) {
     );
 }
 
-/// ★ 원격 항목의 클립보드 게시 — **전용 스레드에서, 마지막 것만**(10-04 · DR-41).
+/// ★ 클립보드 게시 — **전용 스레드에서, 마지막 것만**(10-04 · DR-41).
 ///
-/// 게시가 줄을 서면(잠금 대기·열기 경합) 그 사이 더 새 항목이 올 수 있다 — 낡은 게시는
+/// 게시가 줄을 서면(잠금 대기·열기 경합) 그 사이 더 새 게시가 올 수 있다 — 낡은 게시는
 /// 버린다(큐가 아니라 세대). 세대 확인과 게시를 한 잠금 안에서 해, 늦게 깬 낡은 게시가
-/// 새 내용을 덮어쓰지 못하게 한다.
-fn publish_remote(reps: Vec<RawRep>) {
+/// 새 내용을 덮어쓰지 못하게 한다. `done`은 **게시를 실제로 시도한 경우에만** 워커 스레드에서 불린다
+/// (더 새 게시에 밀려 버려지면 불리지 않는다).
+///
+/// ★ 12-25: 받은 항목(동기화)뿐 아니라 **사용자가 고른 항목**도 이 길로 간다 — 세대를 함께 써야
+/// 재시도 중이던 수신 게시가 사용자가 방금 고른 내용을 덮지 않는다.
+fn publish_async(reps: Vec<RawRep>, done: impl FnOnce(Result<usize, String>) + Send + 'static) {
     use std::sync::atomic::{AtomicU64, Ordering};
     static GEN: AtomicU64 = AtomicU64::new(0);
     static ORDER: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -752,7 +756,7 @@ fn publish_remote(reps: Vec<RawRep>) {
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
                     if GEN.load(Ordering::SeqCst) != mine {
-                        println!("동기화: 클립보드 게시 생략 — 더 새 항목이 왔습니다");
+                        println!("클립보드 게시 생략 — 더 새 게시가 왔습니다");
                         return;
                     }
                     last = nclip_plat::clipboard::set_reps(&reps);
@@ -764,25 +768,62 @@ fn publish_remote(reps: Vec<RawRep>) {
                     std::thread::sleep(Duration::from_millis(25));
                 }
             }
-            match last {
-                Ok(n) => {
-                    println!("동기화: 클립보드 게시 — 표현 {n}개(이 PC에서 바로 붙여넣기 가능)");
-                }
-                Err(e) => {
-                    eprintln!("동기화: 클립보드 게시 실패({e}) — 이력에는 들어갔습니다");
-                    crate::diag::record(
-                        nclip_core::diag::Level::Warn,
-                        nclip_core::Msg::DiagWhatPublish,
-                        None,
-                        e,
-                        nclip_core::Msg::DiagActPublish,
-                    );
-                }
-            }
+            done(last);
         });
     if let Err(e) = spawned {
-        eprintln!("동기화: 게시 스레드 생성 실패({e}) — 이력에는 들어갔습니다");
+        eprintln!("클립보드 게시 스레드 생성 실패({e})");
     }
+}
+
+/// 원격(동기화)으로 받은 항목의 게시.
+fn publish_remote(reps: Vec<RawRep>) {
+    publish_async(reps, |r| match r {
+        Ok(n) => {
+            println!("동기화: 클립보드 게시 — 표현 {n}개(이 PC에서 바로 붙여넣기 가능)");
+        }
+        Err(e) => {
+            eprintln!("동기화: 클립보드 게시 실패({e}) — 이력에는 들어갔습니다");
+            crate::diag::record(
+                nclip_core::diag::Level::Warn,
+                nclip_core::Msg::DiagWhatPublish,
+                None,
+                e,
+                nclip_core::Msg::DiagActPublish,
+            );
+        }
+    });
+}
+
+/// ★ 사용자가 고른 항목의 게시(12-25 · 원격 세션 멈춤 2단계) — **UI 스레드 밖에서** 올린다.
+///
+/// 종전에는 팝업 선택·메인 창 복사·트레이 재게시가 UI 스레드에서 `set_reps`를 직접 불렀다 — mac은 감시 읽기와
+/// 같은 잠금을 써서 감시가 지연 제공 표현(원격 데스크톱 앱)을 기다리는 동안 창·트레이·단축키가 통째로 멎었고,
+/// Windows는 열기에 한 번 실패하면 팝업만 닫히고 붙여넣기가 조용히 사라졌다(콘솔 한 줄뿐).
+/// `ok_log` = 성공 때 찍을 줄의 머리(표현 수는 뒤에 붙인다) · `then` = 게시가 **끝난 뒤** 루프에 보낼 이벤트
+/// (붙여넣기 주입 — 게시 전에 주입하면 옛 내용이 붙는다). 에코 기대(`expect_echo`)는 부르는 쪽이 **먼저** 건다.
+fn publish_picked(
+    reps: Vec<RawRep>,
+    ok_log: String,
+    then: Option<(winit::event_loop::EventLoopProxy<ShellEvent>, ShellEvent)>,
+) {
+    publish_async(reps, move |r| match r {
+        Ok(n) => {
+            println!("{ok_log} — 표현 {n}개 게시");
+            if let Some((proxy, ev)) = then {
+                let _ = proxy.send_event(ev);
+            }
+        }
+        Err(e) => {
+            eprintln!("재적재 실패: {e}");
+            crate::diag::record(
+                nclip_core::diag::Level::Warn,
+                nclip_core::Msg::DiagWhatReload,
+                None,
+                e,
+                nclip_core::Msg::DiagActPublish,
+            );
+        }
+    });
 }
 
 /// 전파 작업 한 건 — UI 스레드가 꾸려 전파 워커에 넘긴다(T-100).
@@ -1572,13 +1613,13 @@ impl Shell {
             eprintln!("평문 표현이 없는 항목입니다");
             return;
         }
-        match nclip_plat::clipboard::set_reps(&reps) {
-            Ok(n) => {
-                println!("복사(메인창): {} — 표현 {n}개", log_item(kind, &label));
-                self.history.expect_echo(pos);
-            }
-            Err(e) => eprintln!("복사 실패: {e}"),
-        }
+        // ★ 게시는 UI 스레드 밖에서(12-25) — 에코 기대는 먼저 건다([`publish_picked`]).
+        self.history.expect_echo(pos);
+        publish_picked(
+            reps,
+            format!("복사(메인창): {}", log_item(kind, &label)),
+            None,
+        );
         self.release_body(id);
     }
 
@@ -1594,15 +1635,10 @@ impl Shell {
             Some(Resolved::Fetching) => return,
             None => item_reps,
         };
-        match nclip_plat::clipboard::set_reps(&reps) {
-            Ok(n) => {
-                println!("재적재: {} — 표현 {n}개 게시", log_item(kind, &label));
-                self.own_image = crate::main_win::parse_dims(&label).map(|d| (d, Instant::now()));
-                // ★ 부분 게시의 에코는 원본 승격으로(08-30 Linux 실기 "같은 항목 둘").
-                self.history.expect_echo(i);
-            }
-            Err(e) => eprintln!("재적재 실패: {e}"),
-        }
+        self.own_image = crate::main_win::parse_dims(&label).map(|d| (d, Instant::now()));
+        // ★ 부분 게시의 에코는 원본 승격으로(08-30 Linux 실기 "같은 항목 둘"). 게시는 UI 스레드 밖에서(12-25).
+        self.history.expect_echo(i);
+        publish_picked(reps, format!("재적재: {}", log_item(kind, &label)), None);
     }
 
     /// ★ 연결 표시 재판정(09-04 · 10-04 T-59) — `sync_on`: None = 기능 꺼짐 · Some(on) = **릴레이** 연결 여부
@@ -2269,22 +2305,15 @@ impl Shell {
             return;
         }
         self.close_popup();
-        match nclip_plat::clipboard::set_reps(&reps) {
-            Ok(n) => {
-                println!("재적재: {} — 표현 {n}개 게시", log_item(kind, &label));
-                self.own_image = crate::main_win::parse_dims(&label).map(|d| (d, Instant::now()));
-                // ★ 부분 게시(평문만 · Linux 1단 한 표현)의 에코 = 원본 승격.
-                self.history.expect_echo(index);
-            }
-            Err(e) => {
-                eprintln!("재적재 실패: {e}");
-                return;
-            }
-        }
-        if self.paste_auto {
-            // 지금 주입하지 않는다 — 팝업 파괴가 컴포지터에 닿은 뒤(다음 바퀴)에.
-            let _ = self.proxy.send_event(ShellEvent::PasteAfterClose(as_));
-        }
+        self.own_image = crate::main_win::parse_dims(&label).map(|d| (d, Instant::now()));
+        // ★ 부분 게시(평문만 · Linux 1단 한 표현)의 에코 = 원본 승격. 게시보다 **먼저** 건다 — 게시가 워커로
+        //   가서(12-25), 감시가 되읽은 캡처가 완료 통지보다 먼저 루프에 닿을 수 있다.
+        self.history.expect_echo(index);
+        // 주입은 게시가 끝난 뒤에(워커가 보낸다) — 그때는 팝업 파괴도 컴포지터에 닿아 있다.
+        let then = self
+            .paste_auto
+            .then(|| (self.proxy.clone(), ShellEvent::PasteAfterClose(as_)));
+        publish_picked(reps, format!("재적재: {}", log_item(kind, &label)), then);
     }
 
     /// ★ 순차 붙여넣기(09-03 ③ — Ditto 화법): 스택 순서대로 게시→주입을 반복한다.
