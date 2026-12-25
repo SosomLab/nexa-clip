@@ -26,6 +26,12 @@ History is stored locally and encrypted by default. Sync between devices is
 end-to-end encrypted and happens only with devices you have approved, either
 directly over the local network or through a relay. No runtime dependencies.
 
+Some antivirus engines flag this package, most likely because the executable in
+the zip is not code signed and each release is a new binary with little
+reputation. The files are built from the public source
+repository by GitHub Actions, and their checksums can be compared with
+SHA256SUMS.txt on the GitHub release page.
+
 License: PolyForm Noncommercial 1.0.0 - free for noncommercial use only;
 commercial use is not permitted under this license.
     </description>
