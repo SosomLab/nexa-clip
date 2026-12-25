@@ -65,6 +65,12 @@ const POLL_TIMER_ID: usize = 2;
 /// 하트비트 간격.
 const POLL_MS: u32 = 2000;
 
+/// ★ 양보 타이머(12-25) — 남의 복사 통지를 받으면 이만큼 기다렸다 읽는다(`wnd_proc` 참조).
+const YIELD_TIMER_ID: usize = 3;
+/// 양보 시간 — 복사한 앱·원격 클립보드 중계·붙여넣을 앱이 먼저 열고 닫기에 충분하고,
+/// 사람이 복사 직후 팝업을 여는 것보다는 짧다.
+const YIELD_MS: u32 = 100;
+
 /// 창 없음 / 실패를 뜻하는 핸들 값.
 const NULL_HANDLE: HANDLE = 0;
 
@@ -216,27 +222,35 @@ impl nclip_core::capture::RepInfo for &SizeOnly {
     }
 }
 
-/// 포맷 하나의 바이트 크기 — **복사 없이**(HGLOBAL = `GlobalSize` · EMF = 바이트 수 조회 · 핸들 포맷 = 0).
+/// 포맷 하나를 **한 번만** 청해 핸들과 바이트 크기를 얻는다 — 복사 없이(HGLOBAL = `GlobalSize` ·
+/// EMF = 바이트 수 조회 · 핸들 포맷 = 청하지 않음).
+///
+/// ★ 핸들을 돌려주는 이유(12-25): `GetClipboardData`는 지연 렌더링을 일으킨다 — 원격 데스크톱의
+/// 클립보드(rdpclip)에서는 그 한 번이 원격 채널 왕복이다. 종전에는 크기를 묻는 데 한 번, 바이트를
+/// 읽는 데 또 한 번 청했다. 핸들은 클립보드를 닫을 때까지 유효하므로 받은 것을 그대로 읽는다.
 ///
 /// # Safety
 /// 클립보드가 열려 있어야 한다.
-unsafe fn format_size(fmt: u32) -> u64 {
+unsafe fn probe_format(fmt: u32) -> (HANDLE, u64) {
     unsafe {
         if fmt == 14 {
             let h = GetClipboardData(14);
             if h == NULL_HANDLE {
-                return 0;
+                return (NULL_HANDLE, 0);
             }
-            return u64::from(GetEnhMetaFileBits(h, 0, core::ptr::null_mut()));
+            return (
+                h,
+                u64::from(GetEnhMetaFileBits(h, 0, core::ptr::null_mut())),
+            );
         }
         if is_handle_format(fmt) {
-            return 0;
+            return (NULL_HANDLE, 0);
         }
         let h = GetClipboardData(fmt);
         if h == NULL_HANDLE {
-            return 0;
+            return (NULL_HANDLE, 0);
         }
-        GlobalSize(h) as u64
+        (h, GlobalSize(h) as u64)
     }
 }
 
@@ -245,8 +259,15 @@ unsafe fn format_size(fmt: u32) -> u64 {
 /// # Safety
 /// 클립보드가 열려 있어야 한다.
 unsafe fn read_hglobal(fmt: u32) -> Option<Vec<u8>> {
+    unsafe { hglobal_bytes(GetClipboardData(fmt)) }
+}
+
+/// 이미 받은 `HGLOBAL` 핸들의 날바이트([`probe_format`]이 준 것 — 다시 청하지 않는다).
+///
+/// # Safety
+/// 클립보드가 열려 있고 `h`가 이번 열기에서 받은 HGLOBAL이어야 한다.
+unsafe fn hglobal_bytes(h: HANDLE) -> Option<Vec<u8>> {
     unsafe {
-        let h = GetClipboardData(fmt);
         if h == NULL_HANDLE {
             return None;
         }
@@ -268,12 +289,11 @@ unsafe fn read_hglobal(fmt: u32) -> Option<Vec<u8>> {
 /// (09-02 — PPT 글상자 렌더 미리보기의 재료 · GDI가 그린다).
 ///
 /// # Safety
-/// 클립보드가 열려 있어야 한다.
-unsafe fn read_emf() -> Option<Vec<u8>> {
+/// 클립보드가 열려 있고 `h`가 이번 열기에서 받은 `CF_ENHMETAFILE` 핸들이어야 한다.
+unsafe fn emf_bytes(h: HANDLE) -> Option<Vec<u8>> {
     /// 상한 — 슬라이드 통째 복사도 넘지 않는 넓은 값(초과 = 손상 취급).
     const EMF_MAX: u32 = 16 * 1024 * 1024;
     unsafe {
-        let h = GetClipboardData(14); // CF_ENHMETAFILE
         if h == NULL_HANDLE {
             return None;
         }
@@ -343,12 +363,17 @@ fn owner_app() -> Option<String> {
 /// 진단(`spike-watch`)에서 한 번만 볼 때 쓴다.
 #[must_use]
 pub fn read_snapshot() -> Option<ClipSnapshot> {
+    let t_open = std::time::Instant::now();
     if !open_with_retry() {
         return None;
     }
+    let waited_ms = t_open.elapsed().as_millis();
+    // ★ 쥔 시간을 잰다(12-25) — 여기서 닫기까지 다른 앱(원격 클립보드 중계 포함)은 클립보드를 못 연다.
+    let t_hold = std::time::Instant::now();
+    // 가장 오래 걸린 포맷(이름 · ms) — 지연 렌더링이 어디서 막히는지 로그로 보기 위한 것.
+    let mut slowest: Option<(String, u128)> = None;
     // SAFETY: 위에서 열었고, 어떤 경로로 빠져나가든 아래에서 반드시 닫는다.
     let snap = unsafe {
-        let seq = u64::from(GetClipboardSequenceNumber());
         let concealed = read_concealed();
         // ★ 이름을 **먼저 전부** 모은다 — `GetClipboardData`는 지연 렌더링을 일으키므로
         //   무엇을 청할지는 표현 목록 전체를 보고 정한다([`nclip_core::capture::skip_render`]).
@@ -382,7 +407,8 @@ pub fn read_snapshot() -> Option<ClipSnapshot> {
         //   한 번 복사(HTML·RTF·DIB·DIBV5·EMF·Embed Source…)는 수십~수백 MB라 그 복사 자체가 피크 메모리였다.
         //   HGLOBAL은 `GlobalSize` · EMF는 `GetEnhMetaFileBits(…, 0, null)` · 핸들 포맷은 0(안 읽는다).
         //   `GetClipboardData`는 지연 렌더링을 일으키지만 복사는 아니다(렌더 비용은 종전과 같다).
-        let mut plan: Vec<(u32, SizeOnly)> = Vec::new();
+        //   ★ 포맷마다 **한 번만** 청한다(12-25) — 받은 핸들을 2단에서 그대로 읽는다([`probe_format`]).
+        let mut plan: Vec<(u32, HANDLE, SizeOnly)> = Vec::new();
         for (fmt, name) in &formats {
             let fmt = *fmt;
             // ★ Excel 행·열 전체 복사 — 그림 표현을 청하면 Excel이 "그림이 너무 커서
@@ -395,17 +421,24 @@ pub fn read_snapshot() -> Option<ClipSnapshot> {
                 ));
                 continue;
             }
+            let t_fmt = std::time::Instant::now();
+            let (handle, bytes) = probe_format(fmt);
+            let ms = t_fmt.elapsed().as_millis();
+            if slowest.as_ref().is_none_or(|(_, top)| ms > *top) {
+                slowest = Some((name.clone(), ms));
+            }
             plan.push((
                 fmt,
+                handle,
                 SizeOnly {
                     name: name.clone(),
-                    bytes: format_size(fmt),
+                    bytes,
                 },
             ));
         }
         // ★ 항목 용량 상한(docs/27 §7 C-1·C-2 · `cap.max_item_mb`) — 필수(대표·HTML·RTF·평문·파일·썸네일 원천)는
         //   남기고 **큰 것부터** 버린다 · 버린 것은 **읽지도 않는다**. 셸도 같은 규칙을 한 번 더 적용한다(mac·Linux 공통).
-        let infos: Vec<&SizeOnly> = plan.iter().map(|(_, i)| i).collect();
+        let infos: Vec<&SizeOnly> = plan.iter().map(|(_, _, i)| i).collect();
         let sel = nclip_core::capture::select_reps(&infos, nclip_core::capture::item_cap_bytes());
         if !sel.dropped.is_empty() {
             let names: Vec<&str> = sel
@@ -427,16 +460,16 @@ pub fn read_snapshot() -> Option<ClipSnapshot> {
         }
         let mut reps = Vec::with_capacity(sel.keep.len());
         for &i in &sel.keep {
-            let (fmt, info) = &plan[i];
-            let fmt = *fmt;
+            let (fmt, handle, info) = &plan[i];
+            let (fmt, handle) = (*fmt, *handle);
             // ⚠️ 핸들 포맷은 바이트를 읽지 않는다 — 이름만 담는다.
             //   ★ 예외: EMF(14)는 GetEnhMetaFileBits로 실바이트를 뽑는다(09-02).
             let data = if fmt == 14 {
-                read_emf().unwrap_or_default()
+                emf_bytes(handle).unwrap_or_default()
             } else if is_handle_format(fmt) {
                 Vec::new()
             } else {
-                read_hglobal(fmt).unwrap_or_default()
+                hglobal_bytes(handle).unwrap_or_default()
             };
             reps.push(RawRep {
                 format: info.name.clone(),
@@ -447,12 +480,45 @@ pub fn read_snapshot() -> Option<ClipSnapshot> {
             reps,
             source_app: owner_app(),
             concealed,
-            seq,
+            // ★ 번호는 **닫기 직전**에 읽는다(12-25) — 우리가 청한 지연 렌더링이 번호를 올렸더라도
+            //   그 뒤의 값이 이 스냅숏의 번호다. 열려 있는 동안은 남이 내용을 바꿀 수 없으므로,
+            //   닫은 뒤 번호가 이 값 그대로면 내용도 그대로다([`read_settled`]가 이것으로 판정한다).
+            seq: u64::from(GetClipboardSequenceNumber()),
         }
     };
     // SAFETY: 짝 맞춘 닫기. 안 닫으면 **다른 앱이 클립보드를 못 쓴다**.
     unsafe { CloseClipboard() };
+    report_read(waited_ms, t_hold.elapsed().as_millis(), &snap, slowest);
     Some(snap)
+}
+
+/// 이만큼(ms) 넘게 걸린 읽기는 진단 스위치와 무관하게 한 줄 남긴다 — 실사용에서 수치를 얻기 위한 것.
+const SLOW_READ_MS: u128 = 300;
+
+/// 읽기 한 번의 소요 시간 줄(12-25) — 평소에는 진단(`NEXA_CLIP_DIAG`)일 때만, 느리면 항상 stderr로
+/// (`adv.log`가 켜져 있으면 `diag.log`에 남는다). 원격 세션에서 "누가 얼마나 쥐었나"를 수치로 본다.
+fn report_read(
+    waited_ms: u128,
+    hold_ms: u128,
+    snap: &ClipSnapshot,
+    slowest: Option<(String, u128)>,
+) {
+    let slow = waited_ms + hold_ms >= SLOW_READ_MS;
+    if !slow && std::env::var_os("NEXA_CLIP_DIAG").is_none() {
+        return;
+    }
+    let bytes: usize = snap.reps.iter().map(|r| r.data.len()).sum();
+    let (slow_name, slow_ms) = slowest.unwrap_or_default();
+    eprintln!(
+        "[diag {}] {}클립보드 읽기 {hold_ms}ms(열기 대기 {waited_ms}ms) · seq {} · 표현 {}개 · {} KB · 가장 느린 형식 {slow_name} {slow_ms}ms · 주인 {} · 스레드 {}",
+        now_hms(),
+        if slow { "느린 " } else { "" },
+        snap.seq,
+        snap.reps.len(),
+        bytes >> 10,
+        snap.source_app.as_deref().unwrap_or("?"),
+        std::thread::current().name().unwrap_or("?"),
+    );
 }
 
 // ───────────────────────────── 감시 루프
@@ -464,6 +530,53 @@ thread_local! {
     static LAST_SEQ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// 남은 재시도 횟수([`RETRY_MAX`]부터 줄어든다).
     static RETRIES_LEFT: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// 양보 타이머([`YIELD_TIMER_ID`])가 걸려 있는가 — 걸려 있으면 그 사이의 통지는 그 한 번에 합친다.
+    static YIELD_ARMED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// 내용 없는 스냅숏을 마지막으로 본 번호와, 하트비트가 그 번호를 연달아 빈 것으로 읽은 횟수.
+    static EMPTY_SEQ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static EMPTY_STREAK: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// 하트비트가 읽지 않고 넘길 남은 횟수([`empty_hb_skip`]).
+    static HB_SKIP: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// ★ 우리 프로세스가 마지막으로 **쓴** 직후의 일련번호(0 = 없음 · 12-25).
+///
+/// 쓰기([`crate::clipboard::set_reps`])가 닫은 직후에 적는다(닫기가 번호를 올리는 경우까지 담으려고 —
+/// 그 사이 남이 바꾸면 값이 어긋나 평소 경로로 갈 뿐이다). 감시는 통지 때 지금 번호가 이 값이면
+/// "방금 우리가 쓴 것"으로 보고 **양보·자리 잡기 없이 한 번만** 읽는다 — 우리 것은 한 번에 다 올리고
+/// 메모리에서 바로 나오므로 기다릴 이유가 없고, 붙여넣기 주입(쓰기 60ms 뒤)보다 먼저 끝내야 대상 앱의
+/// 붙여넣기와 겹치지 않는다. 읽기를 아예 건너뛰지는 않는다(되읽은 에코가 이력 승격을 일으킨다).
+static SELF_SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// 그 앞에 적은 값 — 쓰기는 **닫기 직전과 직후** 두 번 적는다(닫는 순간 통지가 나가므로, 직후에만
+/// 적으면 감시 스레드가 먼저 깨어 "남의 것"으로 볼 틈이 있다).
+static SELF_SEQ_PREV: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// 쓰기 쪽이 **닫기 직전과 직후**에 부른다 — 지금 번호를 "우리가 쓴 것"으로 적는다.
+pub(crate) fn note_self_write() {
+    use std::sync::atomic::Ordering::Relaxed;
+    // SAFETY: 인자 없는 조회 호출.
+    let seq = unsafe { GetClipboardSequenceNumber() };
+    let prev = SELF_SEQ.swap(seq, Relaxed);
+    if prev != seq {
+        SELF_SEQ_PREV.store(prev, Relaxed);
+    }
+}
+
+/// 지금 클립보드가 우리가 마지막으로 쓴 그대로인가.
+fn is_self_write() -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    // SAFETY: 인자 없는 조회 호출.
+    let seq = unsafe { GetClipboardSequenceNumber() };
+    seq != 0 && (seq == SELF_SEQ.load(Relaxed) || seq == SELF_SEQ_PREV.load(Relaxed))
+}
+
+/// 같은 번호가 연달아 빈 것으로 읽힌 횟수 → 하트비트가 읽지 않고 넘길 횟수(12-25).
+///
+/// 내용이 올라오지 않는 클립보드(원격 클립보드 표식뿐 등)를 2초마다 영원히 열던 것을 물린다 —
+/// 2 · 4 · 6 · 8 · 10초 간격으로 늘고 10초에서 멈춘다. 번호는 여전히 "미처리"라 나중에 채워지면 읽힌다
+/// (mac `after_empty` 12-12와 같은 뜻).
+fn empty_hb_skip(streak: u32) -> u32 {
+    streak.min(4)
 }
 
 /// `NEXA_CLIP_DIAG=1`일 때만 stderr로 진단을 찍는다 — 실기에서 *"이벤트가 안 온다"* 와
@@ -493,58 +606,59 @@ fn now_hms() -> String {
 /// ★ 안정화 읽기(09-01 — Sublime `Ctrl+C` 연타 실기) — 앱이 표현을 **순차 게시하는
 /// 도중**을 읽으면 부분 스냅숏이 되고, 다음 읽기와 표현 구성이 달라 같은 복사가
 /// 여러 항목이 된다(Linux 결함 ⑥의 Windows판). **두 번 연속 같게 읽힐 때까지**
-/// 잠깐 기다렸다 다시 읽는다(30ms × 최대 4회 — 전용 감시 스레드라 UI 무관).
-fn read_settled() -> Option<ClipSnapshot> {
-    // ★ 한 벌만 든다(T-81 · 10-17) — 종전엔 직전 스냅숏과 새 스냅숏을 **둘 다** 들고 바이트를 견줬다(큰 복사면 피크 2배).
-    //   직전 것은 **지문**(포맷 · 길이 · FNV-1a)만 남기고 바이트는 버린다. 재읽기에 실패하면 `None` → 호출자의
-    //   재시도 타이머(200ms)가 다시 읽는다(클립보드 내용은 그대로라 잃지 않는다).
+/// 잠깐 기다렸다 확인한다(30ms × 최대 4회 — 전용 감시 스레드라 UI 무관).
+///
+/// ★ 확인은 **다시 읽지 않고 일련번호로** 한다(12-25) — 종전에는 전 포맷을 한 번 더 읽어 지문을 견줬다
+/// (복사 한 번에 열기·읽기 2~5회). 클립보드를 쥔 시간이 그만큼 길었고, 원격 데스크톱에서는 읽기마다
+/// 원격 채널 왕복이 붙었다. 스냅숏의 번호는 닫기 직전 값이므로, 30ms 뒤에도 번호가 그대로면 그 사이
+/// 누구도 내용을 바꾸지 않은 것이다 — 그때만 끝내고, 움직였으면 그때 다시 읽는다.
+///
+/// `settle = false`(우리가 방금 쓴 것)면 한 번 읽고 끝낸다.
+fn read_settled(settle: bool) -> Option<ClipSnapshot> {
     let mut cur = read_snapshot()?;
-    let mut fp = snap_fingerprint(&cur);
+    // 빈 스냅숏은 자리 잡기를 기다리지 않는다 — 어차피 미처리로 두고 재시도가 다시 읽는다.
+    if !settle || !nclip_core::capture::has_content(&cur.reps) {
+        return Some(cur);
+    }
     for _ in 0..4 {
-        let n_prev = cur.reps.len();
-        drop(cur);
         std::thread::sleep(std::time::Duration::from_millis(30));
+        // SAFETY: 인자 없는 조회 호출(클립보드를 열지 않는다).
+        let now = u64::from(unsafe { GetClipboardSequenceNumber() });
+        if now == cur.seq {
+            return Some(cur);
+        }
+        diag(&format!(
+            "아직 자리 잡는 중(seq {} → {now}) — 다시 읽음",
+            cur.seq
+        ));
+        // ★ 한 벌만 든다(T-81 · 10-17) — 직전 것을 버린 뒤에 다시 읽는다(큰 복사의 피크 2배 방지).
+        //   재읽기에 실패하면 `None` → 호출자의 재시도 타이머(200ms)가 다시 읽는다(내용은 그대로라 잃지 않는다).
+        drop(cur);
         let Some(next) = read_snapshot() else {
             diag("안정화 재읽기 실패(다른 앱이 잠깐 잡음) — 재시도에 맡김");
             return None;
         };
-        let nfp = snap_fingerprint(&next);
-        if nfp == fp {
-            return Some(next);
-        }
-        diag(&format!(
-            "표현이 아직 변함({}개 → {}개) — 재확인",
-            n_prev,
-            next.reps.len()
-        ));
-        fp = nfp;
         cur = next;
     }
     Some(cur)
 }
 
-/// 스냅숏 지문 — 표현마다 (포맷, 길이, FNV-1a 64). 바이트 전체 비교와 같은 판정을 **바이트를 들지 않고** 한다.
-fn snap_fingerprint(s: &ClipSnapshot) -> Vec<(String, usize, u64)> {
-    s.reps
-        .iter()
-        .map(|r| {
-            let mut h = 0xcbf2_9ce4_8422_2325u64;
-            for &b in &r.data {
-                h ^= u64::from(b);
-                h = h.wrapping_mul(0x0100_0000_01b3);
-            }
-            (r.format.clone(), r.data.len(), h)
-        })
-        .collect()
+/// [`try_deliver`]의 결과.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Outcome {
+    /// 처리했다(전달했거나 중복 번호라 건너뜀) — 재시도할 일이 아니다.
+    Done,
+    /// 열었지만 내용이 없다 — 번호를 "미처리"로 두고 재시도한다.
+    Empty,
+    /// 클립보드를 열지 못했다.
+    Busy,
 }
 
-/// 스냅숏을 읽어 콜백에 넘긴다. **클립보드를 열지 못했으면 `false`**.
-///
-/// 읽기는 됐지만 중복 일련번호라 건너뛴 경우는 `true`다 — 재시도할 일이 아니다.
-fn try_deliver() -> bool {
-    let Some(snap) = read_settled() else {
+/// 스냅숏을 읽어 콜백에 넘긴다.
+fn try_deliver(settle: bool) -> Outcome {
+    let Some(snap) = read_settled(settle) else {
         diag("클립보드 열기 실패");
-        return false;
+        return Outcome::Busy;
     };
     // ★ **전이 중간의 빈 스냅숏은 "처리했다"고 치면 안 된다**(08-27 실기 ⑫).
     //
@@ -553,9 +667,16 @@ fn try_deliver() -> bool {
     // 여기서 `LAST_SEQ`를 갱신해 버리면 하트비트도 이벤트도 그 복사를 **영영 못 본다** —
     // 실패로 돌려 재시도 타이머(200ms)가 채워진 뒤를 다시 읽게 한다.
     if !nclip_core::capture::has_content(&snap.reps) {
-        diag(&format!("내용 없는 스냅숏(seq {}) — 재시도", snap.seq));
-        return false;
+        // 같은 번호가 이어지는 동안은 첫 줄만 찍는다(재시도마다 같은 줄이 쌓이지 않게).
+        if EMPTY_SEQ.with(|c| c.replace(snap.seq)) != snap.seq {
+            EMPTY_STREAK.with(|c| c.set(0));
+            diag(&format!("내용 없는 스냅숏(seq {}) — 재시도", snap.seq));
+        }
+        return Outcome::Empty;
     }
+    EMPTY_SEQ.with(|c| c.set(0));
+    EMPTY_STREAK.with(|c| c.set(0));
+    HB_SKIP.with(|c| c.set(0));
     // ⚠️ 같은 일련번호가 두 번 오는 일이 있다(리스너 중복 등록·앱의 재게시).
     //    걸러 내지 않으면 목록에 같은 항목이 쌍으로 쌓인다.
     let dup = LAST_SEQ.with(|c| {
@@ -573,25 +694,56 @@ fn try_deliver() -> bool {
             }
         });
     }
-    true
+    Outcome::Done
+}
+
+/// 통지·양보 타이머에서 한 번 읽어 보고, 안 되면 재시도 타이머를 건다.
+///
+/// # Safety
+/// `hwnd`는 이 스레드의 감시 창이어야 한다.
+unsafe fn deliver_or_retry(hwnd: HWND, settle: bool) {
+    // ⚠️ **실패를 조용히 버리면 안 된다** — 탐색기 복사는 비동기 플러시(`AsyncFlag`)
+    //    동안 클립보드를 계속 쥐고 있어 [`open_with_retry`]의 275ms를 넘기기도 한다.
+    //    그리고 `WM_CLIPBOARDUPDATE`는 **병합**되므로 다시 오지 않는다 —
+    //    여기서 놓치면 *"복사가 안 잡혔다"* 로 끝난다(08-27 실기 2차).
+    // SAFETY: 호출자가 준 창 핸들로 타이머를 걸고 끈다.
+    unsafe {
+        if try_deliver(settle) == Outcome::Done {
+            KillTimer(hwnd, RETRY_TIMER_ID);
+            RETRIES_LEFT.with(|c| c.set(0));
+        } else {
+            RETRIES_LEFT.with(|c| c.set(RETRY_MAX));
+            SetTimer(hwnd, RETRY_TIMER_ID, RETRY_MS, 0);
+        }
+    }
 }
 
 unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     if msg == WM_CLIPBOARDUPDATE {
         diag("WM_CLIPBOARDUPDATE 수신");
-        // ⚠️ **실패를 조용히 버리면 안 된다** — 탐색기 복사는 비동기 플러시(`AsyncFlag`)
-        //    동안 클립보드를 계속 쥐고 있어 [`open_with_retry`]의 275ms를 넘기기도 한다.
-        //    그리고 `WM_CLIPBOARDUPDATE`는 **병합**되므로 다시 오지 않는다 —
-        //    여기서 놓치면 *"복사가 안 잡혔다"* 로 끝난다(08-27 실기 2차).
         // SAFETY: 방금 받은 창 핸들로 타이머를 걸고 끈다.
         unsafe {
-            if try_deliver() {
-                KillTimer(hwnd, RETRY_TIMER_ID);
-                RETRIES_LEFT.with(|c| c.set(0));
-            } else {
-                RETRIES_LEFT.with(|c| c.set(RETRY_MAX));
-                SetTimer(hwnd, RETRY_TIMER_ID, RETRY_MS, 0);
+            if is_self_write() {
+                // 우리가 방금 쓴 것 — 양보·자리 잡기 없이 한 번만 읽는다([`SELF_SEQ`]).
+                KillTimer(hwnd, YIELD_TIMER_ID);
+                YIELD_ARMED.with(|c| c.set(false));
+                deliver_or_retry(hwnd, false);
+            } else if !YIELD_ARMED.with(|c| c.replace(true)) {
+                // ★ 남의 복사는 **바로 읽지 않고 잠깐 양보**한다(12-25) — 통지 직후에는 복사한 앱·원격
+                //   클립보드 중계(rdpclip)·붙여넣으려는 앱이 클립보드를 열 차례다. 우리가 먼저 열어 전
+                //   포맷을 청하면 그들이 기다린다(원격 세션에서는 세션의 복사·붙여넣기가 멎는다).
+                //   타이머가 걸린 동안 또 오는 통지는 그 한 번에 합친다(다시 걸지 않으므로 상한 = YIELD_MS).
+                SetTimer(hwnd, YIELD_TIMER_ID, YIELD_MS, 0);
             }
+        }
+        return 0;
+    }
+    if msg == WM_TIMER && w == YIELD_TIMER_ID {
+        // SAFETY: 위와 같은 창 핸들.
+        unsafe {
+            KillTimer(hwnd, YIELD_TIMER_ID);
+            YIELD_ARMED.with(|c| c.set(false));
+            deliver_or_retry(hwnd, !is_self_write());
         }
         return 0;
     }
@@ -599,7 +751,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
         let left = RETRIES_LEFT.with(|c| c.get());
         // SAFETY: 위와 같은 창 핸들.
         unsafe {
-            if try_deliver() || left <= 1 {
+            if try_deliver(true) == Outcome::Done || left <= 1 {
                 KillTimer(hwnd, RETRY_TIMER_ID);
                 RETRIES_LEFT.with(|c| c.set(0));
             } else {
@@ -611,12 +763,31 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
     if msg == WM_TIMER && w == POLL_TIMER_ID {
         // ★ 안전망 — 일련번호가 움직였는데 이벤트를 못 받았으면 여기서 잡는다.
         //   이벤트 경로가 이미 처리했으면 번호가 같아서 아무 일도 안 한다(중복 없음).
+        //   양보·재시도 타이머가 걸려 있으면 그쪽이 읽을 차례다(겹쳐 읽지 않는다).
         // SAFETY: 인자 없는 조회 호출.
         let seq = u64::from(unsafe { GetClipboardSequenceNumber() });
-        if seq != 0 && LAST_SEQ.with(|c| c.get()) != seq {
-            diag(&format!("하트비트 — 놓친 변화 감지(seq {seq})"));
+        let pending = YIELD_ARMED.with(|c| c.get()) || RETRIES_LEFT.with(|c| c.get()) > 0;
+        if seq != 0 && !pending && LAST_SEQ.with(|c| c.get()) != seq {
+            // ★ 같은 번호를 이미 빈 것으로 읽었으면 물러서며 읽는다([`empty_hb_skip`] · 12-25) —
+            //   종전에는 내용이 올라오지 않는 클립보드를 2초마다 횟수 제한 없이 다시 열었다.
+            if EMPTY_SEQ.with(|c| c.get()) == seq {
+                let skip = HB_SKIP.with(|c| c.get());
+                if skip > 0 {
+                    HB_SKIP.with(|c| c.set(skip - 1));
+                    return 0;
+                }
+            } else {
+                diag(&format!("하트비트 — 놓친 변화 감지(seq {seq})"));
+            }
             // 열기 실패·빈 스냅숏이면 그냥 둔다 — 다음 하트비트가 다시 본다.
-            let _ = try_deliver();
+            if try_deliver(true) == Outcome::Empty {
+                let streak = EMPTY_STREAK.with(|c| {
+                    let n = c.get().saturating_add(1);
+                    c.set(n);
+                    n
+                });
+                HB_SKIP.with(|c| c.set(empty_hb_skip(streak)));
+            }
         }
         return 0;
     }
@@ -755,6 +926,15 @@ mod tests {
         assert!(is_bitmap_format(standard_name(17).unwrap()));
         assert!(is_files_format(standard_name(15).unwrap()));
         assert!(nclip_core::is_plain_format(standard_name(13).unwrap()));
+    }
+
+    /// 내용 없는 클립보드의 하트비트 읽기는 2초 → 10초로 물러나고 거기서 멈춘다(12-25).
+    #[test]
+    fn empty_heartbeat_backs_off_to_cap() {
+        assert_eq!(empty_hb_skip(0), 0);
+        assert_eq!(empty_hb_skip(1), 1);
+        assert_eq!(empty_hb_skip(4), 4);
+        assert_eq!(empty_hb_skip(u32::MAX), 4, "상한 = 4번 건너뜀(10초 간격)");
     }
 
     #[test]

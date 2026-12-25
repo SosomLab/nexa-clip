@@ -353,7 +353,11 @@ mod imp {
                 }
             }
         }
+        // ★ 닫기 직전·직후의 번호를 "우리가 쓴 것"으로 적는다(12-25) — 감시가 이 번호의 통지는 양보·자리 잡기
+        //   없이 한 번만 읽는다(붙여넣기 주입보다 먼저 끝나야 한다 · [`crate::watch_win::note_self_write`]).
+        crate::watch_win::note_self_write();
         drop(guard);
+        crate::watch_win::note_self_write();
         if posted == 0 {
             return Err("표현 게시에 전부 실패했습니다".into());
         }
@@ -556,6 +560,9 @@ mod imp {
                     n += 1;
                 }
             }
+            // ★ 쓴 직후의 번호를 "우리가 쓴 것"으로 적는다(12-25) — 감시가 이 번호의 변화는 양보·자리 잡기
+            //   없이 한 번만 읽는다([`crate::watch_mac::note_self_write`]). 잠금을 쥔 채라 감시와 엇갈리지 않는다.
+            crate::watch_mac::note_self_write(pb.changeCount() as u64);
             n
         });
         if posted == 0 {
