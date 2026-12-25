@@ -173,6 +173,10 @@ pub struct FileStore {
     /// 항목 → 참조 blob 목록(제거 때 감산용).
     item_blobs: HashMap<u64, Vec<[u8; 32]>>,
     degraded: bool,
+    /// 쓰기 실패 누계 — 압축이 새 세그먼트를 끝까지 썼는지 가리는 데 쓴다(12-25).
+    write_errs: u64,
+    /// 재생 때 찢긴·안 열리는 레코드가 나온 세그먼트(12-25) — 그 뒤에 이어 쓰지 않고, 압축 뒤 `.bad`로 보관한다.
+    torn: Vec<PathBuf>,
 }
 
 // ★ 수동 Debug — 마스터 키는 어떤 로그에도 안 나간다.
@@ -226,6 +230,8 @@ impl FileStore {
                 blob_refs: HashMap::new(),
                 item_blobs: HashMap::new(),
                 degraded: false,
+                write_errs: 0,
+                torn: Vec::new(),
             },
             archived,
         })
@@ -256,6 +262,7 @@ impl FileStore {
             eprintln!("저장 실패({what}): {e} — 이력은 이 세션 동안 메모리에 유지됩니다");
         }
         self.degraded = true;
+        self.write_errs += 1;
     }
 
     fn append_record(&mut self, plain: &[u8]) {
@@ -263,18 +270,24 @@ impl FileStore {
             Ok(s) => s,
             Err(e) => return self.fail("봉인", &e),
         };
+        let Ok(len) = u32::try_from(rec.len()) else {
+            return self.fail("쓰기", &"레코드가 4GB를 넘는다");
+        };
+        // ★ 길이와 본문을 한 덩어리로 쓴다(12-25) — 둘 사이에서 실패하면 길이만 남은 반쪽 레코드가 된다.
+        let mut buf = Vec::with_capacity(4 + rec.len());
+        buf.extend_from_slice(&len.to_le_bytes());
+        buf.extend_from_slice(&rec);
         let path = self.seg_path(self.seg_no);
-        let r = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&path)
-            .and_then(|mut f| {
-                f.write_all(&u32::try_from(rec.len()).unwrap_or(0).to_le_bytes())?;
-                f.write_all(&rec)
-            });
-        match r {
+        match append_whole(&path, &buf) {
             Ok(()) => self.events += 1,
-            Err(e) => self.fail("쓰기", &e),
+            Err((e, rolled_back)) => {
+                // ★ 반쪽을 되돌리지 못했으면 이 세그먼트 뒤에 더 붙이지 않는다 — 찢긴 자리 뒤의 기록은
+                //   재생 때 경계를 잃는다(12-14 디스크 가득 → 12-25 재기동 때 이력이 12-14로 되돌아간 사고).
+                if !rolled_back {
+                    self.seg_no += 1;
+                }
+                self.fail("쓰기", &e);
+            }
         }
     }
 
@@ -472,18 +485,25 @@ impl FileStore {
             };
             self.index_bytes += bytes.len() as u64;
             let mut off = 0usize;
+            let mut bad = false;
             while off + 4 <= bytes.len() {
-                let len =
-                    u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap_or([0; 4])) as usize;
-                let Some(rec) = bytes.get(off + 4..off + 4 + len) else {
-                    break; // 잘린 꼬리(크래시 관용) — 여기까지가 진실이다
-                };
-                off += 4 + len;
-                let Some(plain) = sealed::open(DOMAIN_IDX, &self.master, rec) else {
-                    // 봉투가 안 열린다 = 손상·바꿔치기 — 이 세그먼트의 나머지는 못 믿는다.
+                let Some((plain, next)) = record_at(&bytes, off, &self.master) else {
+                    // ★ 찢긴·안 열리는 레코드(12-25) — 그 레코드만 버리고, 뒤에서 **열리는** 다음 레코드를 찾아 잇는다.
+                    //   봉투(AEAD)가 열려야만 레코드로 치므로 손상·바꿔치기를 받아들이는 일은 없다(fail-closed 유지).
+                    //   종전에는 여기서 세그먼트의 나머지를 전부 버려, 중간 한 건이 깨지면 그 뒤 기록이 다 사라졌다.
                     dropped += 1;
-                    break;
+                    bad = true;
+                    match (off + 1..bytes.len())
+                        .find(|&o| record_at(&bytes, o, &self.master).is_some())
+                    {
+                        Some(o) => {
+                            off = o;
+                            continue;
+                        }
+                        None => break,
+                    }
                 };
+                off = next;
                 events += 1;
                 let mut r = codec::R(&plain);
                 match r.u8() {
@@ -523,6 +543,10 @@ impl FileStore {
                     _ => dropped += 1,
                 }
             }
+            // 4바이트가 안 되는 꼬리(길이만 반쯤 써진 것)도 찢긴 것이다.
+            if bad || off != bytes.len() {
+                self.torn.push(seg);
+            }
         }
         if dropped > 0 {
             eprintln!("저장소: 손상 레코드 {dropped}건 건너뜀(fail-closed)");
@@ -543,8 +567,13 @@ impl FileStore {
     }
 
     /// 살아 있는 항목만 새 세그먼트로 다시 쓰고 옛 세그먼트를 지운다.
+    ///
+    /// ★ 12-25: 새 세그먼트를 **끝까지 썼을 때만** 옛것을 지운다(쓰다 실패하면 옛것이 유일한 사본이다 —
+    ///   남겨 두면 재생이 옛것 → 새것 순으로 읽어 같은 결과가 된다). 찢긴 세그먼트는 지우지 않고 `.bad`로 보관한다.
     fn compact(&mut self, items: &[StoredItem]) {
         let old: Vec<PathBuf> = (0..=self.seg_no).map(|n| self.seg_path(n)).collect();
+        let torn = std::mem::take(&mut self.torn);
+        let errs = self.write_errs;
         self.seg_no += 1;
         self.events = 0;
         // 최신이 앞인 목록을 **오래된 것부터** Add — 재생하면 같은 순서가 된다.
@@ -558,10 +587,52 @@ impl FileStore {
                 }
             }
         }
+        if self.write_errs != errs {
+            return;
+        }
         for p in old {
-            let _ = std::fs::remove_file(p);
+            if torn.contains(&p) {
+                let _ = std::fs::rename(&p, p.with_extension("bad"));
+            } else {
+                let _ = std::fs::remove_file(p);
+            }
         }
     }
+}
+
+/// `off`에서 시작하는 레코드 하나 — (평문, 다음 레코드 자리). 길이가 파일을 넘거나 봉투가 안 열리면 `None`.
+fn record_at(bytes: &[u8], off: usize, master: &[u8; 32]) -> Option<(Vec<u8>, usize)> {
+    let len = u32::from_le_bytes(bytes.get(off..off + 4)?.try_into().ok()?) as usize;
+    let end = (off + 4).checked_add(len)?;
+    let rec = bytes.get(off + 4..end)?;
+    // 싼 검사 먼저 — 다음 레코드를 찾느라 바이트마다 불릴 때 복호를 시도하지 않게.
+    if !sealed::is_sealed(rec) {
+        return None;
+    }
+    Some((sealed::open(DOMAIN_IDX, master, rec)?, end))
+}
+
+/// 세그먼트 끝에 레코드 한 덩어리를 붙인다. 실패하면 (오류, 원래 길이로 되돌렸는가).
+fn append_whole(path: &Path, buf: &[u8]) -> Result<(), (std::io::Error, bool)> {
+    let before = std::fs::metadata(path).map_or(0, |m| m.len());
+    let r = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .and_then(|mut f| f.write_all(buf));
+    let Err(e) = r else { return Ok(()) };
+    // 붙이기 전용 핸들로는 Windows에서 길이를 못 줄인다 — 쓰기 핸들로 다시 연다.
+    let rolled_back = match std::fs::metadata(path) {
+        Ok(m) if m.len() == before => true,
+        Ok(_) => std::fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .and_then(|f| f.set_len(before))
+            .is_ok(),
+        // 파일이 아예 안 생겼다 = 찢긴 것이 없다.
+        Err(_) => before == 0,
+    };
+    Err((e, rolled_back))
 }
 
 const EV_ADD: u8 = 1;
@@ -618,7 +689,9 @@ impl HistoryStore for FileStore {
         // 죽은 이벤트가 살아 있는 항목의 몇 배면 열 때 한 번 압축한다. ★ 09-04: 인덱스가 8MB를 넘고 죽은 이벤트가
         //   하나라도 있으면 개수와 무관하게 압축 — 구본 RGBA 섬네일 레코드(장당 1MB)가 개수 조건을 못 채운 채 남는다.
         let big_dead = self.index_bytes > 8 << 20 && events > items.len();
-        if events > items.len() * COMPACT_RATIO + 64 || big_dead {
+        // ★ 12-25: 찢긴 세그먼트가 있으면 조건과 무관하게 깨끗한 새 세그먼트로 옮긴다 — 찢긴 꼬리 뒤에 이어 쓰면
+        //   새 기록이 다음 재생 때 경계를 잃는다. 압축이 실패해도 seg_no는 새 세그먼트를 가리킨다.
+        if events > items.len() * COMPACT_RATIO + 64 || big_dead || !self.torn.is_empty() {
             self.compact(&items);
         }
         items
@@ -812,6 +885,98 @@ mod tests {
         let mut s = FileStore::open(&d).unwrap().store;
         let items = s.load();
         assert_eq!(items.iter().map(|i| i.id).collect::<Vec<_>>(), vec![1]);
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    /// 세그먼트 파일의 레코드 경계(시작 오프셋 목록 + 끝).
+    fn bounds(bytes: &[u8]) -> Vec<usize> {
+        let mut v = vec![0usize];
+        let mut off = 0usize;
+        while off + 4 <= bytes.len() {
+            off += 4 + u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap()) as usize;
+            v.push(off);
+        }
+        v
+    }
+
+    fn ids(s: &mut FileStore) -> Vec<u64> {
+        s.load().iter().map(|i| i.id).collect()
+    }
+
+    /// ★ 12-25 재현: 중간 레코드 하나가 깨져도 **그 뒤 기록은 산다**(종전 = 뒤가 전부 사라져 이력이 옛 상태로 되돌아감).
+    #[test]
+    fn broken_middle_record_keeps_later_records() {
+        let d = tmp("mid");
+        {
+            let mut s = FileStore::open(&d).unwrap().store;
+            s.add(&item(1, "a", b"a"));
+            s.add(&item(2, "b", b"b"));
+            let mut pin = item(3, "c", b"c");
+            pin.pinned = true;
+            s.add(&pin);
+            s.remove(1);
+        }
+        let seg = d.join("index").join("seg-000001.idx");
+        let mut bytes = std::fs::read(&seg).unwrap();
+        let b = bounds(&bytes);
+        bytes[b[2] - 1] ^= 0xff; // 2번 레코드의 인증 태그를 깬다
+        std::fs::write(&seg, &bytes).unwrap();
+        let mut s = FileStore::open(&d).unwrap().store;
+        let items = s.load();
+        assert_eq!(items.iter().map(|i| i.id).collect::<Vec<_>>(), vec![3]);
+        assert!(items[0].pinned, "깨진 레코드 뒤의 고정 항목이 산다");
+        assert!(
+            d.join("index").join("seg-000001.bad").exists(),
+            "찢긴 원본은 보관"
+        );
+        // 깨끗한 새 세그먼트로 옮겨졌다 — 다시 열어도 같고, 새 기록도 남는다.
+        s.add(&item(4, "d", b"d"));
+        let mut s2 = FileStore::open(&d).unwrap().store;
+        assert_eq!(ids(&mut s2), vec![4, 3]);
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    /// ★ 반쪽만 써진 레코드(디스크 가득 · 강제 종료) 뒤에 이어 쓴 기록도 산다.
+    #[test]
+    fn half_written_record_does_not_swallow_what_follows() {
+        let d = tmp("half");
+        {
+            let mut s = FileStore::open(&d).unwrap().store;
+            s.add(&item(1, "a", b"a"));
+            s.add(&item(2, "b", b"b"));
+        }
+        let seg = d.join("index").join("seg-000001.idx");
+        let bytes = std::fs::read(&seg).unwrap();
+        let b = bounds(&bytes);
+        // 1번 · (1번의 앞 절반 = 반쪽 레코드) · 2번
+        let mut torn = bytes[..b[1]].to_vec();
+        torn.extend_from_slice(&bytes[..b[1] / 2]);
+        torn.extend_from_slice(&bytes[b[1]..]);
+        std::fs::write(&seg, &torn).unwrap();
+        let mut s = FileStore::open(&d).unwrap().store;
+        assert_eq!(ids(&mut s), vec![2, 1]);
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    /// ★ 잘린 꼬리 뒤에 새 기록을 붙여도 다음에 열 때 남는다(종전 = 잘린 꼬리에 이어 써서 새 기록이 같이 버려짐).
+    #[test]
+    fn records_added_after_a_torn_tail_survive() {
+        let d = tmp("tail");
+        {
+            let mut s = FileStore::open(&d).unwrap().store;
+            s.add(&item(1, "a", b"a"));
+            s.add(&item(2, "b", b"b"));
+        }
+        let seg = d.join("index").join("seg-000001.idx");
+        let bytes = std::fs::read(&seg).unwrap();
+        std::fs::write(&seg, &bytes[..bytes.len() - 3]).unwrap();
+        {
+            let mut s = FileStore::open(&d).unwrap().store;
+            assert_eq!(ids(&mut s), vec![1]);
+            s.add(&item(3, "c", b"c"));
+        }
+        let mut s = FileStore::open(&d).unwrap().store;
+        assert_eq!(ids(&mut s), vec![3, 1]);
         let _ = std::fs::remove_dir_all(d);
     }
 
