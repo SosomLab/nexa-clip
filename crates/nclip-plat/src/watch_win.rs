@@ -413,14 +413,6 @@ pub fn read_snapshot() -> Option<ClipSnapshot> {
         let mut v5_skipped: Option<(u32, String)> = None;
         for (i, (fmt, name)) in formats.iter().enumerate() {
             let fmt = *fmt;
-            // ★ 같은 그림의 다른 포장은 청하지 않는다(12-26) — `CF_DIB`·`CF_DIBV5`는 둘 다 무압축이고 하나만
-            //   올려도 OS가 나머지를 지어낸다. 원격 데스크톱 클립보드에서는 청할 때마다 그림 한 장이
-            //   무압축으로 건너온다(화면 캡처 한 번에 10~33MB씩 두 번 → 그동안 그 세션이 멎는다).
-            if nclip_core::capture::redundant_image(&names, i) {
-                diag(&format!("같은 그림의 다른 형식 — 건너뜀({name})"));
-                v5_skipped = Some((fmt, name.clone()));
-                continue;
-            }
             // ★ Excel 행·열 전체 복사 — 그림 표현을 청하면 Excel이 "그림이 너무 커서
             //   잘립니다"를 띄운다(10-04 실기). 상한 이내의 일반 범위에서 벡터 그림만 청한다.
             if nclip_core::capture::skip_render(&names, name, link.as_deref()) {
@@ -429,6 +421,14 @@ pub fn read_snapshot() -> Option<ClipSnapshot> {
                     link.as_deref()
                         .and_then(nclip_core::capture::cell_range_dims)
                 ));
+                continue;
+            }
+            // ★ 같은 그림의 다른 포장은 청하지 않는다(12-26) — `CF_DIB`·`CF_DIBV5`는 둘 다 무압축이고 하나만
+            //   올려도 OS가 나머지를 지어낸다. 원격 데스크톱 클립보드에서는 청할 때마다 그림 한 장이
+            //   무압축으로 건너온다(화면 캡처 한 번에 10~33MB씩 두 번 → 그동안 그 세션이 멎는다).
+            if nclip_core::capture::redundant_image(&names, i) {
+                diag(&format!("같은 그림의 다른 형식 — 건너뜀({name})"));
+                v5_skipped = Some((fmt, name.clone()));
                 continue;
             }
             let t_fmt = std::time::Instant::now();
@@ -449,8 +449,10 @@ pub fn read_snapshot() -> Option<ClipSnapshot> {
         // ★ `CF_DIB`가 빈 것으로 왔으면 건너뛴 `CF_DIBV5`를 마저 청한다(12-26 실측 — 색 공간 칸이 0인 V5만
         //   올린 주인은 목록에 `CF_DIB`가 있어도 OS가 지어내지 못해 0바이트다. 그대로 두면 그림이 통째로 빠진다).
         if let Some((fmt, name)) = v5_skipped {
-            let dib_ok = plan.iter().any(|(f, _, i)| *f == 8 && i.bytes > 0);
-            if !dib_ok {
+            // ⚠️ `CF_DIB`를 **청했는데 비었을 때만** — 일부러 청하지 않은 경우(Excel 셀 범위 · 위 `skip_render`)에
+            //   V5를 청하면 그 생략이 무의미해진다("그림이 너무 커서 잘립니다" 창 · 10-04).
+            let dib_empty = plan.iter().any(|(f, _, i)| *f == 8 && i.bytes == 0);
+            if dib_empty {
                 diag("CF_DIB가 비어 있음 — CF_DIBV5를 마저 읽음");
                 let (handle, bytes) = probe_format(fmt);
                 plan.push((fmt, handle, SizeOnly { name, bytes }));
