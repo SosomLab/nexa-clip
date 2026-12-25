@@ -690,6 +690,7 @@ unsafe fn read_once(
         let (seq, concealed) = (list.seq, list.concealed);
         // 지금 이 번호의 내용을 읽는다 — 구조 스레드가 본다([`rescue_loop`]).
         READ_SEQ.store(seq, std::sync::atomic::Ordering::Relaxed);
+        RESCUE_WAKE.1.notify_one();
         let mut reps = Vec::new();
         let mut moved = false;
         'items: for entries in &list.items {
@@ -914,6 +915,11 @@ fn deliver(sink: &std::sync::Mutex<Sink>, snap: ClipSnapshot) {
 
 /// 감시 읽기가 지금 읽고 있는 내용의 번호(0 = 읽는 중이 아니다).
 static READ_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// 구조 스레드를 깨우는 신호 — 읽기가 시작될 때만 울린다(평소에는 구조 스레드가 잠들어 있다 · DR-9).
+static RESCUE_WAKE: (std::sync::Mutex<()>, std::sync::Condvar) =
+    (std::sync::Mutex::new(()), std::sync::Condvar::new());
+/// 읽는 중이 아닐 때 구조 스레드가 자는 시간(ms) — 신호를 놓쳤을 때의 안전망일 뿐이다.
+const RESCUE_IDLE_MS: u64 = 5000;
 /// 구조 스레드가 마지막으로 대신 읽어 넘긴 번호(0 = 없음).
 static RESCUED_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// 감시가 낡은 내용을 붙든 채 이만큼(ms) 지나면 대신 읽는다. 멀쩡한 읽기는 타입 하나를 받을 때마다 번호를
@@ -942,9 +948,23 @@ fn rescue_loop(sink: &dyn Fn(ClipSnapshot)) {
     // 대신 읽기에 실패한 번호 — 같은 내용을 두고 프로세스를 거듭 띄우지 않는다.
     let mut failed: u64 = 0;
     loop {
-        std::thread::sleep(std::time::Duration::from_millis(ACTIVE_MS));
         let reading = READ_SEQ.load(Relaxed);
         if reading == 0 {
+            // 읽는 중이 아니다 — 다음 읽기가 시작될 때까지 잔다(주기적으로 깨지 않는다).
+            stale_since = None;
+            let idle = RESCUE_WAKE
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if READ_SEQ.load(Relaxed) == 0 {
+                let _ = RESCUE_WAKE
+                    .1
+                    .wait_timeout(idle, std::time::Duration::from_millis(RESCUE_IDLE_MS));
+            }
+            continue;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(ACTIVE_MS));
+        if READ_SEQ.load(Relaxed) != reading {
             stale_since = None;
             continue;
         }
