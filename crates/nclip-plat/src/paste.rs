@@ -144,6 +144,7 @@ mod imp {
     extern "system" {
         fn GetForegroundWindow() -> isize;
         fn IsWindow(hwnd: isize) -> i32;
+        fn IsHungAppWindow(hwnd: isize) -> i32;
         fn GetWindowThreadProcessId(hwnd: isize, pid: *mut u32) -> u32;
         fn AttachThreadInput(attach: u32, attach_to: u32, do_attach: i32) -> i32;
         fn SendInput(count: u32, inputs: *const Input, size: i32) -> u32;
@@ -180,6 +181,15 @@ mod imp {
         let hwnd = *target;
         if unsafe { IsWindow(hwnd) } == 0 {
             return Err(PasteError::TargetGone);
+        }
+        // ★ 응답 없는 창에는 붙지 않는다(12-25 · 원격 세션 멈춤 3단계) — `AttachThreadInput`은 두 스레드의 입력
+        //   처리를 한데 묶는다. 대상 스레드가 메시지를 안 퍼 가는 동안 묶이면 **우리 UI 스레드의 입력도 같이 선다**
+        //   (붙였다 떼는 호출 자체가 그 스레드를 기다리기도 한다). 원격 데스크톱 창이 클립보드 왕복으로 굳어 있는
+        //   때가 바로 이 경우다. 주입은 포기하고 알린다 — 클립보드에는 이미 실려 있어 사용자가 직접 붙일 수 있다.
+        if unsafe { IsHungAppWindow(hwnd) } != 0 {
+            return Err(PasteError::Os(
+                "대상 창이 응답하지 않습니다 — 주입 생략".into(),
+            ));
         }
         unsafe {
             // ★ AttachThreadInput 없이 SetForegroundWindow만 부르면 깜빡이고 만다.
