@@ -287,20 +287,72 @@ fn frontmost_app() -> Option<String> {
 /// `public.file-url`이 항목 수만큼 반복되고, [`ClipSnapshot::file_paths`]가 모아 준다.
 #[must_use]
 pub fn read_snapshot() -> Option<ClipSnapshot> {
+    let t_lock = std::time::Instant::now();
     // ★ 쓰기(`clipboard::set_reps`)와 같은 잠금(09-04 — 병렬 set/read SIGSEGV 실측).
     let _serial = crate::clipboard::clip_serial();
+    let waited_ms = t_lock.elapsed().as_millis();
+    // ★ 읽는 시간을 잰다(12-25) — 지연 제공 타입(원격 데스크톱 앱이 올린 것 등)은 `dataForType:`에서
+    //   주인 앱이 데이터를 만들어 줄 때까지 막히고, 그동안 위 잠금을 쥐고 있다.
+    let t_read = std::time::Instant::now();
+    let mut slowest: Option<(String, u128)> = None;
     // SAFETY: 반환 객체는 전부 autorelease — 풀을 짝 맞춰 닫는다.
-    unsafe {
+    let snap = unsafe {
         let pool = objc_autoreleasePoolPush();
-        let snap = read_snapshot_inner();
+        let snap = read_snapshot_inner(&mut slowest);
         objc_autoreleasePoolPop(pool);
         snap
+    };
+    if let Some(s) = &snap {
+        report_read(waited_ms, t_read.elapsed().as_millis(), s, slowest);
     }
+    snap
+}
+
+/// 이만큼(ms) 넘게 걸린 읽기는 진단 스위치와 무관하게 한 줄 남긴다 — 실사용에서 수치를 얻기 위한 것.
+const SLOW_READ_MS: u128 = 300;
+
+/// 읽기 한 번의 소요 시간 줄(12-25 · `watch_win::report_read`와 같은 규약) — 평소에는 진단일 때만,
+/// 느리면 항상 stderr로(`adv.log`가 켜져 있으면 `diag.log`에 남는다).
+fn report_read(waited_ms: u128, read_ms: u128, snap: &ClipSnapshot, slowest: Option<(String, u128)>) {
+    let slow = waited_ms + read_ms >= SLOW_READ_MS;
+    if !slow && std::env::var_os("NEXA_CLIP_DIAG").is_none() {
+        return;
+    }
+    let bytes: usize = snap.reps.iter().map(|r| r.data.len()).sum();
+    let (slow_name, slow_ms) = slowest.unwrap_or_default();
+    eprintln!(
+        "[diag] {}클립보드 읽기 {read_ms}ms(잠금 대기 {waited_ms}ms) · seq {} · 표현 {}개 · {} KB · 가장 느린 형식 {slow_name} {slow_ms}ms · 앞 앱 {} · 스레드 {}",
+        if slow { "느린 " } else { "" },
+        snap.seq,
+        snap.reps.len(),
+        bytes >> 10,
+        snap.source_app.as_deref().unwrap_or("?"),
+        std::thread::current().name().unwrap_or("?"),
+    );
+}
+
+/// `dataForType:` 한 번 — 걸린 시간을 재서 가장 느린 타입을 남긴다.
+///
+/// # Safety
+/// autorelease 풀 안에서, 유효한 수신자·타입으로 불러야 한다.
+unsafe fn timed_data(
+    recv: Id,
+    t: Id,
+    name: &str,
+    slowest: &mut Option<(String, u128)>,
+) -> Option<Vec<u8>> {
+    let t0 = std::time::Instant::now();
+    let data = unsafe { ns_data(send1(recv, b"dataForType:\0", t)) };
+    let ms = t0.elapsed().as_millis();
+    if slowest.as_ref().is_none_or(|(_, top)| ms > *top) {
+        *slowest = Some((name.to_string(), ms));
+    }
+    data
 }
 
 /// # Safety
 /// autorelease 풀 안에서 불러야 한다.
-unsafe fn read_snapshot_inner() -> Option<ClipSnapshot> {
+unsafe fn read_snapshot_inner(slowest: &mut Option<(String, u128)>) -> Option<ClipSnapshot> {
     unsafe {
         let pb = send0(cls(b"NSPasteboard\0"), b"generalPasteboard\0");
         if pb.is_null() {
@@ -347,9 +399,7 @@ unsafe fn read_snapshot_inner() -> Option<ClipSnapshot> {
                 let mut data = if concealed {
                     Vec::new()
                 } else {
-                    send1(item, b"dataForType:\0", t)
-                        .pipe(|d| ns_data(d))
-                        .unwrap_or_default()
+                    timed_data(item, t, &name, slowest).unwrap_or_default()
                 };
                 if name == "public.file-url" && !data.is_empty() {
                     data = resolve_file_url(&data).unwrap_or(data);
@@ -374,9 +424,7 @@ unsafe fn read_snapshot_inner() -> Option<ClipSnapshot> {
                 let mut data = if concealed {
                     Vec::new()
                 } else {
-                    send1(pb, b"dataForType:\0", t)
-                        .pipe(|d| ns_data(d))
-                        .unwrap_or_default()
+                    timed_data(pb, t, &name, slowest).unwrap_or_default()
                 };
                 if name == "public.file-url" && !data.is_empty() {
                     data = resolve_file_url(&data).unwrap_or(data);
@@ -401,13 +449,113 @@ unsafe fn read_snapshot_inner() -> Option<ClipSnapshot> {
     }
 }
 
-/// `.pipe` 흉내 — objc 호출 사슬을 한 줄로 잇기 위한 내부 도우미.
-trait Pipe: Sized {
-    fn pipe<T>(self, f: impl FnOnce(Self) -> T) -> T {
-        f(self)
+/// 지금 파스텔보드의 **타입 이름 목록 지문** — 내용에는 손대지 않는다(`dataForType:` 없음 · 12-25).
+///
+/// 항목 순서대로 타입 이름을 이어 해시한다 — [`names_fp`]로 스냅숏의 표현 이름과 견줄 수 있다.
+/// 같은 내용이 계속 다시 올라오는 폭주에서 "읽기 전에" 같은 종류인지 보는 데 쓴다.
+fn types_sig() -> u64 {
+    let _serial = crate::clipboard::clip_serial();
+    // SAFETY: nil은 전부 검사한다. 반환 객체는 autorelease — 풀을 짝 맞춰 닫는다.
+    unsafe {
+        let pool = objc_autoreleasePoolPush();
+        let mut names: Vec<String> = Vec::new();
+        let pb = send0(cls(b"NSPasteboard\0"), b"generalPasteboard\0");
+        let items = if pb.is_null() {
+            core::ptr::null_mut()
+        } else {
+            send0(pb, b"pasteboardItems\0")
+        };
+        if !items.is_null() {
+            let item_n = send0_int(items, b"count\0") as usize;
+            for i in 0..item_n {
+                let item = send1_idx(items, b"objectAtIndex:\0", i);
+                if item.is_null() {
+                    continue;
+                }
+                let types = send0(item, b"types\0");
+                if types.is_null() {
+                    continue;
+                }
+                let type_n = send0_int(types, b"count\0") as usize;
+                for j in 0..type_n {
+                    if let Some(n) = ns_string(send1_idx(types, b"objectAtIndex:\0", j)) {
+                        names.push(n);
+                    }
+                }
+            }
+        }
+        objc_autoreleasePoolPop(pool);
+        names_fp(names.iter().map(String::as_str))
     }
 }
-impl<T> Pipe for T {}
+
+/// 이름 목록의 지문(FNV-1a 64 · 이름 사이에 구분 바이트).
+fn names_fp<'a>(names: impl Iterator<Item = &'a str>) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for n in names {
+        for &b in n.as_bytes().iter().chain(std::iter::once(&0xffu8)) {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+    h
+}
+
+/// 스냅숏 내용의 **표본 지문** — 표현마다 이름 · 길이 · 앞뒤 64KB만 해시한다(12-25).
+///
+/// 폭주 판정([`repeat_hold_ms`]) 전용이다 — 같은 내용이 다시 읽혔는지를 싸게 본다(수십 MB 그림을
+/// 통째로 해시하지 않는다). 이력의 중복 판정에는 쓰지 않는다(그쪽은 전체 지문).
+fn sample_fp(reps: &[RawRep]) -> u64 {
+    const EDGE: usize = 64 * 1024;
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    let mut eat = |bytes: &[u8]| {
+        for &b in bytes {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+    };
+    for r in reps {
+        eat(r.format.as_bytes());
+        eat(&(r.data.len() as u64).to_le_bytes());
+        if r.data.len() <= EDGE * 2 {
+            eat(&r.data);
+        } else {
+            eat(&r.data[..EDGE]);
+            eat(&r.data[r.data.len() - EDGE..]);
+        }
+    }
+    h
+}
+
+/// 같은 내용이 연달아 읽힌 횟수 → 다음 읽기까지 물러설 시간(ms · 12-25 · T-99).
+///
+/// 원격 데스크톱 앱은 같은 내용을 번호만 올려 계속 다시 올린다(12-12 실측 — TIFF 32.9MB). 그때마다
+/// 통째로 읽으면 매번 원격에서 데이터를 받아 오고, 그 앱은 우리 요청을 처리하느라 사용자의 붙여넣기를
+/// 못 받는다. 두 번째까지는 기다리지 않고(사용자가 같은 것을 다시 복사한 경우), 그 뒤로 0.5 · 1 · 2초로
+/// 물러선다. 타입 목록이 달라지면 물러서지 않는다(호출자 판정) — 다른 종류의 새 복사는 바로 읽힌다.
+fn repeat_hold_ms(same_streak: u32) -> u64 {
+    match same_streak {
+        0 | 1 => 0,
+        2 => 500,
+        3 => 1000,
+        _ => 2000,
+    }
+}
+
+/// ★ 우리 프로세스가 마지막으로 **쓴** 직후의 `changeCount`(0 = 없음 · 12-25).
+///
+/// 감시는 번호가 이 값이면 "방금 우리가 쓴 것"으로 보고 양보·자리 잡기 없이 한 번만 읽는다
+/// (`watch_win::SELF_SEQ`와 같은 뜻 — 읽기를 건너뛰지는 않는다. 되읽은 에코가 이력 승격을 일으킨다).
+static SELF_CC: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// 쓰기([`crate::clipboard::set_reps`])가 쓴 직후 부른다.
+pub(crate) fn note_self_write(cc: u64) {
+    SELF_CC.store(cc, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// 남의 복사를 감지한 뒤 읽기 전에 양보하는 시간(12-25 · `watch_win::YIELD_MS`와 같은 뜻) —
+/// 붙여넣으려는 앱과 원격 데스크톱 앱이 먼저 데이터를 주고받게 둔다.
+const YIELD_MS: u64 = 100;
 
 // ───────────────────────────── 감시 루프
 
@@ -432,43 +580,64 @@ fn diag(msg: &str) {
 /// ★ 안정화 읽기(09-04 mac 실기 — "한 번 복사가 두 항목") — 앱이 표현을 **여러 단계로
 /// 게시**하면(`changeCount` 연쇄 +N) 첫 단계를 읽은 부분 스냅숏과 최종본이 서로 달라
 /// 같은 복사가 두 항목이 된다(Windows Sublime 연타 증식 09-01과 동일 계열).
-/// `watch_win::read_settled`와 같은 문법 — **두 번 연속 같게 읽힐 때까지**(30ms × 최대 4회).
-fn read_settled() -> Option<ClipSnapshot> {
+/// `watch_win::read_settled`와 같은 문법 — 잠깐 기다렸다 확인한다(30ms × 최대 4회).
+///
+/// ★ 확인은 **다시 읽지 않고 `changeCount`로** 한다(12-25) — 종전에는 전 타입을 한 번 더 읽어 바이트를
+/// 견줬다(복사 한 번에 통째 읽기 2~5회 · 원격 데스크톱 앱이 올린 것이면 읽기마다 원격에서 받아 온다).
+/// 번호가 스냅숏의 것 그대로면 그 사이 누구도 파스텔보드를 바꾸지 않았다 — 움직였을 때만 다시 읽는다.
+///
+/// `settle = false`(우리가 방금 쓴 것)면 한 번 읽고 끝낸다.
+fn read_settled(settle: bool) -> Option<ClipSnapshot> {
     let mut cur = read_snapshot()?;
     // ★ 빈 스냅숏은 자리 잡기를 기다리지 않는다(12-12) — 어차피 미처리로 두고 다음 틱에 다시 읽는다.
-    if cur.reps.is_empty() {
+    if !settle || cur.reps.is_empty() {
         return Some(cur);
     }
     for _ in 0..4 {
         std::thread::sleep(std::time::Duration::from_millis(30));
+        let now = change_count();
+        if now == cur.seq {
+            return Some(cur);
+        }
+        diag(&format!(
+            "아직 자리 잡는 중(seq {} → {now}) — 다시 읽음",
+            cur.seq
+        ));
         let Some(next) = read_snapshot() else {
             return Some(cur); // 재읽기 실패 — 지금 것을 쓴다(없는 것보다 낫다).
         };
-        let same = next.seq == cur.seq
-            && cur.reps.len() == next.reps.len()
-            && cur
-                .reps
-                .iter()
-                .zip(&next.reps)
-                .all(|(a, b)| a.format == b.format && a.data == b.data);
-        if same {
-            return Some(next);
-        }
-        diag(&format!(
-            "아직 자리 잡는 중(seq {} → {}) — 재확인",
-            cur.seq, next.seq
-        ));
         cur = next;
     }
     Some(cur)
 }
 
+/// 남의 복사를 읽기 전에 잠깐 양보한다 — 그 사이 번호가 또 움직이면 조금 더(최대 4번) 기다린다.
+/// 돌려주는 값은 양보가 끝난 시점의 번호다.
+fn yield_before_read(mut cc: u64) -> u64 {
+    for _ in 0..4 {
+        std::thread::sleep(std::time::Duration::from_millis(YIELD_MS));
+        let now = change_count();
+        if now == cc {
+            break;
+        }
+        cc = now;
+    }
+    cc
+}
+
 fn poll_loop(sink: &Sink) {
+    use std::sync::atomic::Ordering::Relaxed;
     // 시작 시점의 내용은 "새 복사"가 아니다 — 지금 번호를 기준선으로 삼는다.
     let mut last = change_count();
     let mut idle_ticks: u32 = 0;
     // 내용 없는 스냅숏·읽기 실패가 이어진 횟수 — 재시도 주기를 정한다([`after_empty`]).
     let mut empty_streak: u32 = 0;
+    // 같은 내용 재게시 폭주 판정(12-25 · [`repeat_hold_ms`]) — 직전에 읽은 것의 타입 목록 지문 ·
+    // 내용 표본 지문 · 같은 내용이 이어진 횟수 · 읽은 시각.
+    let mut last_types: u64 = 0;
+    let mut last_fp: u64 = 0;
+    let mut same_streak: u32 = 0;
+    let mut last_read = std::time::Instant::now();
     loop {
         std::thread::sleep(std::time::Duration::from_millis(interval_ms(idle_ticks)));
         let cc = change_count();
@@ -476,9 +645,26 @@ fn poll_loop(sink: &Sink) {
             idle_ticks = idle_ticks.saturating_add(1);
             continue;
         }
+        let own = cc == SELF_CC.load(Relaxed);
+        if !own {
+            // ★ 같은 내용이 계속 다시 올라오는 중이면 물러선다(T-99) — 타입 목록이 직전에 읽은 것과
+            //   같고, 물러설 시간이 아직 안 지났으면 이번 틱은 읽지 않는다(번호는 "미처리"로 둔다 —
+            //   시간이 지나면 읽는다). 타입 목록만 보므로 내용에는 손대지 않는다.
+            let hold = repeat_hold_ms(same_streak);
+            if hold > 0
+                && last_read.elapsed() < std::time::Duration::from_millis(hold)
+                && types_sig() == last_types
+            {
+                idle_ticks = 0;
+                continue;
+            }
+        }
         diag(&format!("changeCount {last} → {cc}"));
-        // 변화 감지 — 내용을 읽는다(★ 자리 잡은 최종본만 — 아래 read_settled).
-        match read_settled() {
+        // ★ 남의 복사는 바로 읽지 않고 잠깐 양보한다(12-25) — 우리가 먼저 전 타입을 청하면 붙여넣으려는
+        //   앱이 그 뒤에 줄을 선다. 우리가 쓴 것은 양보·자리 잡기 없이 한 번만 읽는다([`SELF_CC`]).
+        let own = own || yield_before_read(cc) == SELF_CC.load(Relaxed);
+        // 변화 감지 — 내용을 읽는다(★ 자리 잡은 최종본만 — 위 read_settled).
+        match read_settled(!own) {
             // ★ 결함 ⑫의 교훈: **내용 없는 스냅숏은 미처리** — 번호를 올리지 않고
             //   다음 틱에 다시 읽는다(비우고→채우는 틈을 읽었을 수 있다).
             //   표식(concealed)이 있는 것은 이름만 있어도 **처리된 것**이다 — 게이트가 버린다.
@@ -487,6 +673,21 @@ fn poll_loop(sink: &Sink) {
                 last = snap.seq.max(last.wrapping_add(1));
                 idle_ticks = 0;
                 empty_streak = 0;
+                let fp = sample_fp(&snap.reps);
+                same_streak = if fp == last_fp {
+                    same_streak.saturating_add(1)
+                } else {
+                    0
+                };
+                if same_streak >= 2 {
+                    diag(&format!(
+                        "같은 내용 재게시 {same_streak}회째 — 다음 읽기 {}ms 물러섬",
+                        repeat_hold_ms(same_streak)
+                    ));
+                }
+                last_fp = fp;
+                last_types = names_fp(snap.reps.iter().map(|r| r.format.as_str()));
+                last_read = std::time::Instant::now();
                 sink(snap);
             }
             Some(snap) => {
@@ -556,6 +757,47 @@ mod tests {
         }
         assert_eq!(interval_ms(ticks), IDLE_MAX_MS);
         assert_eq!(after_empty(u32::MAX, u32::MAX), u32::MAX);
+    }
+
+    /// 같은 내용 재게시는 두 번째까지 바로 읽고, 그 뒤로 0.5 · 1 · 2초로 물러서 2초에서 멈춘다(12-25).
+    #[test]
+    fn repeat_hold_backs_off_after_second_repeat() {
+        assert_eq!(repeat_hold_ms(0), 0);
+        assert_eq!(repeat_hold_ms(1), 0, "같은 것을 한 번 더 복사한 것은 기다리지 않는다");
+        assert_eq!(repeat_hold_ms(2), 500);
+        assert_eq!(repeat_hold_ms(3), 1000);
+        assert_eq!(repeat_hold_ms(4), 2000);
+        assert_eq!(repeat_hold_ms(u32::MAX), 2000);
+    }
+
+    /// 표본 지문은 이름 · 길이 · 앞뒤 바이트에 반응하고, 타입 지문은 이름 경계를 구분한다(12-25).
+    #[test]
+    fn fingerprints_tell_content_and_types_apart() {
+        let rep = |f: &str, d: Vec<u8>| RawRep {
+            format: f.into(),
+            data: d,
+        };
+        let a = [rep("public.utf8-plain-text", b"hello".to_vec())];
+        let b = [rep("public.utf8-plain-text", b"hellp".to_vec())];
+        assert_eq!(sample_fp(&a), sample_fp(&a));
+        assert_ne!(sample_fp(&a), sample_fp(&b));
+        // 큰 표현 — 앞뒤 64KB 밖의 차이는 표본에 안 잡히지만 길이가 다르면 갈린다.
+        let big = |n: usize, last: u8| {
+            let mut v = vec![7u8; n];
+            *v.last_mut().unwrap() = last;
+            [rep("public.tiff", v)]
+        };
+        assert_ne!(sample_fp(&big(300_000, 1)), sample_fp(&big(300_000, 2)));
+        assert_ne!(sample_fp(&big(300_000, 1)), sample_fp(&big(300_001, 1)));
+        assert_ne!(
+            names_fp(["ab", "c"].into_iter()),
+            names_fp(["a", "bc"].into_iter()),
+            "이름 경계가 지문에 들어간다"
+        );
+        assert_eq!(
+            names_fp(a.iter().map(|r| r.format.as_str())),
+            names_fp(["public.utf8-plain-text"].into_iter())
+        );
     }
 
     /// 민감 표식 셋은 **존재만으로** 금지다(docs/20 §297 · fail-closed).
