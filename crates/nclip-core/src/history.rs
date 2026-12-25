@@ -287,13 +287,24 @@ fn fingerprint(reps: &[RawRep]) -> u64 {
         .collect();
     sorted.sort();
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    // ★ 8바이트씩 먹는다(12-26) — 종전에는 바이트마다 곱셈 한 번이라 24MB 그림 한 장에 약 90ms였고
+    //   (mac 실측 · 릴리스 · 약 265MB/초), 캡처 한 건에 두 번(맨 앞 반복 판정 · 이력 넣기) 화면 스레드에서 돌았다.
+    //   이 값은 메모리 안에서만 쓴다(저장·전송하지 않는다 · 같은 내용 판정은 바이트 비교로 확정한다).
+    const M: u64 = 0x9e37_79b9_7f4a_7c15;
     let mut eat = |b: &[u8]| {
-        for &x in b {
-            h ^= u64::from(x);
-            h = h.wrapping_mul(0x1_0000_01b3);
+        let mut words = b.chunks_exact(8);
+        for w in &mut words {
+            let v = u64::from_le_bytes([w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]]);
+            h = (h ^ v).wrapping_mul(M);
+            h ^= h >> 32;
         }
-        h ^= 0xff; // 필드 경계 — "ab"+"c"와 "a"+"bc"를 구분한다.
-        h = h.wrapping_mul(0x1_0000_01b3);
+        for &x in words.remainder() {
+            h = (h ^ u64::from(x)).wrapping_mul(M);
+            h ^= h >> 32;
+        }
+        // 필드 경계와 길이 — "ab"+"c"와 "a"+"bc"를 구분한다.
+        h = (h ^ (b.len() as u64) ^ 0xff00_0000_0000_0000).wrapping_mul(M);
+        h ^= h >> 32;
     };
     for (f, d) in sorted {
         eat(f.as_bytes());

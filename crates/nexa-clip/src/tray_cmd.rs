@@ -114,8 +114,7 @@ static PRE_LAST: std::sync::Mutex<Option<(u64, crate::capq::PreThumb)>> =
 /// [`forget_pre_thumb`]가 불린 횟수 — 디코드 중에 불렸는지 준비 스레드가 안다.
 static PRE_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// 미리 만든 섬네일을 잊는다 — 이력에 들이지 않은 캡처(감시 끔 · 제외 앱 · 민감)나 지운 항목의 그림이
-/// 메모리에 남지 않게.
+/// 미리 만든 섬네일을 잊는다 — 이력에 들이지 않은 캡처(감시 끔 · 제외 앱 · 민감)의 그림이 메모리에 남지 않게.
 fn forget_pre_thumb() {
     PRE_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     *PRE_LAST
