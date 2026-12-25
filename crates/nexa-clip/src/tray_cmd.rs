@@ -214,6 +214,12 @@ pub(crate) enum ShellEvent {
     Hotkey(u32),
     /// ★ 평문 붙여넣기 뒤 원본 클립보드 복원(09-04 — 0.3초 뒤) — 값 = 항목 id.
     RestoreClipboard(u64),
+    /// ★ 평문 붙여넣기의 평문 게시가 끝났다(12-25) — 이제 주입한다. 값 = 항목 id.
+    PastePlainInject(u64),
+    /// ★ 받은 파일의 게시가 끝났다(12-25) — 기다리던 붙여넣기를 주입한다(실패하면 "파일 준비됨" 알림).
+    PasteFilesInject(PasteAs),
+    /// ★ 받은 파일이 클립보드에 올라갔다(12-25) — "파일 준비됨" 알림을 띄운다(주입은 하지 않는 경우).
+    FilesReady,
     /// 전역 단축키 등록 결과 — 실패 = 다른 앱이 선점(충돌을 화면에 알린다).
     HotkeyStatus(bool),
     /// ★ 팝업을 닫은 **다음 루프 바퀴**에 주입한다(08-30 Linux 실기 "첫 번만 붙는다").
@@ -382,7 +388,8 @@ pub(crate) fn xfer_policy(conf: &Settings) -> crate::xfer::Policy {
 
 /// 이 OS의 붙여넣기 키 표기(알림 문구).
 /// ★ 시험 격리(12-13 · T-96 후속 동기화 실측) — `NEXA_CLIP_TEST_ISOLATE`가 있으면 이 인스턴스는
-/// **실제 클립보드를 읽지도 쓰지도 않는다**: ① 감시가 잡은 스냅숏을 버린다(사용자가 복사한 것이 시험
+/// **실제 클립보드 내용을 이력에 들이지도, 클립보드에 쓰지도 않는다**(감시 스레드는 뜨고 OS 클립보드를 읽는다 —
+/// 버리는 것은 읽은 뒤다 · T-108): ① 감시가 잡은 스냅숏을 버린다(사용자가 복사한 것이 시험
 /// 프로필 이력·시험 피어로 가지 않는다) ② 동기화로 받은 항목을 이력에만 넣고 게시하지 않는다(사용자
 /// 클립보드를 덮지 않는다 · 파일 사전 캐시 완료 게시 포함). 기동 명령 `clip.push`는 그대로 이력·전파를
 /// 탄다 — 같은 PC의 격리 프로필 두 개로 동기화 경로를 비접촉 실측하는 용도(`scripts/sync-cmd-e2e.sh`).
@@ -879,12 +886,7 @@ fn publish_picked(
         Ok(n) => {
             println!("{ok_log} — 표현 {n}개 게시");
             if let Some((proxy, ev)) = then {
-                use std::sync::atomic::Ordering;
-                // 표지를 먼저 세운다 — 다음 게시가 이 주입보다 앞서 클립보드를 바꾸지 않게.
-                INJECT_PENDING.store(true, Ordering::SeqCst);
-                if proxy.send_event(ev).is_err() {
-                    INJECT_PENDING.store(false, Ordering::SeqCst);
-                }
+                ask_inject(&proxy, ev);
             }
         }
         Err(e) => {
@@ -898,6 +900,27 @@ fn publish_picked(
             );
         }
     });
+}
+
+/// 받은 파일(캐시)의 게시가 끝난 뒤 할 일([`Shell::publish_cached`]).
+#[derive(Clone, Copy)]
+enum AfterCached {
+    /// 사전 캐시 완료 — 로그만. 사용자가 고른 것이 아니라 더 새 쓰기에 밀리면 버린다.
+    Precache,
+    /// 붙여넣기가 기다렸지만 늦었다 — "파일 준비됨" 알림.
+    Notify,
+    /// 붙여넣기가 기다리고 있다 — 주입(안 되면 알림).
+    Inject,
+}
+
+/// 게시가 끝났으니 루프에 붙여넣기 주입을 청한다 — 표지를 **먼저** 세워, 다음 게시가 이 주입보다 앞서
+/// 클립보드를 바꾸지 않게 한다. 주입한 쪽이 [`note_inject_done`]으로 내린다.
+fn ask_inject(proxy: &winit::event_loop::EventLoopProxy<ShellEvent>, ev: ShellEvent) {
+    use std::sync::atomic::Ordering;
+    INJECT_PENDING.store(true, Ordering::SeqCst);
+    if proxy.send_event(ev).is_err() {
+        INJECT_PENDING.store(false, Ordering::SeqCst);
+    }
 }
 
 /// 전파 작업 한 건 — UI 스레드가 꾸려 전파 워커에 넘긴다(T-100).
@@ -1199,16 +1222,21 @@ impl Shell {
         if !self.paste.capture_focus() {
             eprintln!("평문 붙여넣기: 대상 창을 기억하지 못했습니다");
         }
-        match nclip_plat::clipboard::set_reps(&reps) {
-            Ok(_) => self.history.expect_echo(0),
-            Err(e) => {
-                eprintln!("평문 붙여넣기: 게시 실패 — {e}");
-                return;
-            }
-        }
+        // ★ 게시는 UI 스레드 밖에서(12-25 · T-107) — 끝나면 워커가 `PastePlainInject`를 보내 주입으로 잇는다.
+        self.history.expect_echo(0);
+        publish_picked(
+            reps,
+            "평문 붙여넣기: 평문".to_string(),
+            Some((self.proxy.clone(), ShellEvent::PastePlainInject(id))),
+        );
+    }
+
+    /// 평문 붙여넣기의 뒷부분 — 평문 게시가 끝난 뒤 지금 포그라운드에 주입하고 0.3초 뒤 원본을 되돌린다.
+    fn paste_plain_inject(&mut self, id: u64) {
         let proxy = self.proxy.clone();
         // 주입 결과를 알리고 0.3초 뒤 원본을 되돌린다 — 복원은 **주입 뒤**여야 한다.
         let finish = move |r: Result<(), nclip_core::PasteError>| {
+            note_inject_done();
             match r {
                 Ok(()) => println!("평문 붙여넣기: 주입 ok — 0.3초 뒤 원본 복원"),
                 Err(e) => {
@@ -1251,13 +1279,9 @@ impl Shell {
         if reps.iter().all(|r| r.data.is_empty()) {
             return;
         }
-        match nclip_plat::clipboard::set_reps(&reps) {
-            Ok(n) => {
-                println!("평문 붙여넣기: 원본 복원 — 표현 {n}개");
-                self.history.expect_echo(pos);
-            }
-            Err(e) => eprintln!("원본 복원 실패: {e}"),
-        }
+        // ★ 게시는 UI 스레드 밖에서(12-25 · T-107). 주입 뒤 여유(160ms)는 게시 워커가 지킨다.
+        self.history.expect_echo(pos);
+        publish_picked(reps, "평문 붙여넣기: 원본 복원".to_string(), None);
         self.release_body(id);
     }
 
@@ -2546,7 +2570,11 @@ impl Shell {
     /// 캐시된 파일 항목을 **OS 클립보드에 게시**(파일 표현 + 경로 텍스트) — 성공이면 `true`.
     /// 되읽힌 캡처는 `on_captured`의 캐시 에코 승격이 흡수하고, `from_reps`는 캐시 경로 페이로드를 만들지 않는다
     /// (09-12 4·5차) — 그래서 여기서 게시해도 2PC 연쇄가 열리지 않는다.
-    fn publish_cached(&mut self, item_id: u64, as_: PasteAs) -> bool {
+    ///
+    /// ★ 12-25(T-107): 게시는 UI 스레드 밖에서 — 반환 `true` = **게시를 청했다**(캐시에 있다). 게시가 **실제로 끝난
+    /// 뒤에** 할 일은 `after`가 정한다(알림·주입·로그 — 게시 전에 "준비됨"이라 알리면 실패 때 옛 내용이 붙는다).
+    /// 게시 실패는 워커가 진단 기록으로 남긴다.
+    fn publish_cached(&mut self, item_id: u64, as_: PasteAs, after: AfterCached) -> bool {
         let _ = self.ensure_loaded(item_id);
         let Some(m) = self
             .history
@@ -2563,18 +2591,28 @@ impl Shell {
             .map(|p| p.to_string_lossy().into_owned())
             .collect();
         let reps = cached_reps(&local, as_);
-        match nclip_plat::clipboard::set_reps(&reps) {
+        if let Some(pos) = (0..self.history.len())
+            .find(|&i| self.history.get(i).is_some_and(|it| it.id == item_id))
+        {
+            self.history.expect_echo(pos);
+        }
+        let files = local.len();
+        let proxy = self.proxy.clone();
+        // 사전 캐시 게시는 사용자가 고른 것이 아니다 — 그 사이 사용자가 다른 것을 복사·선택했으면 버린다.
+        let user = !matches!(after, AfterCached::Precache);
+        publish_async(reps, user, move |r| match r {
             Ok(n) => {
-                println!(
-                    "파일 공유: 받기 완료 — 파일 {}개 게시(표현 {n}개)",
-                    local.len()
-                );
-                if let Some(pos) = (0..self.history.len())
-                    .find(|&i| self.history.get(i).is_some_and(|it| it.id == item_id))
-                {
-                    self.history.expect_echo(pos);
+                println!("파일 공유: 받기 완료 — 파일 {files}개 게시(표현 {n}개)");
+                match after {
+                    AfterCached::Precache => println!(
+                        "[{}] 파일 공유: 사전 캐시 완료 — 최신 항목이라 클립보드 게시(이 PC에서 바로 붙여넣기 가능)",
+                        crate::diag::now_hms()
+                    ),
+                    AfterCached::Notify => {
+                        let _ = proxy.send_event(ShellEvent::FilesReady);
+                    }
+                    AfterCached::Inject => ask_inject(&proxy, ShellEvent::PasteFilesInject(as_)),
                 }
-                true
             }
             Err(e) => {
                 eprintln!("파일 공유: 클립보드 게시 실패({e}) — 캐시에는 있습니다");
@@ -2585,7 +2623,46 @@ impl Shell {
                     e,
                     nclip_core::Msg::DiagActFiles,
                 );
-                false
+            }
+        });
+        true
+    }
+
+    /// "파일 준비됨 — 붙여넣으세요" 알림.
+    fn notify_files_ready(&mut self) {
+        let lang = current_lang();
+        self.tray.notify(
+            tr(lang, Msg::XferPanel),
+            &tr(lang, Msg::NotifyFilesReady).replacen("{}", paste_key_label(), 1),
+            false,
+            "",
+        );
+    }
+
+    /// 받은 파일의 게시가 끝난 뒤 — 기다리던 붙여넣기를 주입한다. 주입이 안 되면(대상 창이 사라짐·응답 없음)
+    /// 알림으로 바꾼다(클립보드에는 실려 있다).
+    fn paste_files_inject(&mut self, as_: PasteAs) {
+        // ★ Linux는 주입을 워커에서(10-05 · T-41 ④) — 실패하면 워커가 알림 이벤트를 보낸다.
+        #[cfg(target_os = "linux")]
+        {
+            let proxy = self.proxy.clone();
+            self.paste.restore_and_paste_detached(as_, move |r| {
+                note_inject_done();
+                if let Err(e) = r {
+                    eprintln!(
+                        "파일 공유: 받은 뒤 붙여넣기 실패 {e:?} — 클립보드에는 실려 있습니다"
+                    );
+                    let _ = proxy.send_event(ShellEvent::FilesReady);
+                }
+            });
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let r = self.paste.restore_and_paste(as_);
+            note_inject_done();
+            if let Err(e) = r {
+                eprintln!("파일 공유: 받은 뒤 붙여넣기 실패 {e:?} — 클립보드에는 실려 있습니다");
+                self.notify_files_ready();
             }
         }
     }
@@ -2601,12 +2678,8 @@ impl Shell {
             //   덮지 않는다(배지 `[캐시됨]` · 고르면 즉시). 09-12 4차가 껐던 게시를 5차 구조 가드 위에서 되살린 것.
             let newest = self.history.get(0).is_some_and(|it| it.id == item_id);
             if newest && !test_isolated() {
-                if self.publish_cached(item_id, PasteAs::Original) {
-                    println!(
-                        "[{}] 파일 공유: 사전 캐시 완료 — 최신 항목이라 클립보드 게시(이 PC에서 바로 붙여넣기 가능)",
-                        crate::diag::now_hms()
-                    );
-                }
+                // 완료 줄은 게시가 실제로 끝난 뒤 워커가 찍는다.
+                let _ = self.publish_cached(item_id, PasteAs::Original, AfterCached::Precache);
             } else {
                 println!(
                     "[{}] 파일 공유: 사전 캐시 완료 — 항목 {item_id}(최신 항목이 아니라 게시 없음 · 고르면 즉시)",
@@ -2615,35 +2688,17 @@ impl Shell {
             }
         } else if done {
             let as_ = pending.map_or(PasteAs::Original, |(a, _)| a);
-            if self.publish_cached(item_id, as_) {
-                // ★ 붙여넣기가 기다렸고 금방 끝났으면 주입 — 늦었으면 알림만(사용자는 이미 딴 데 있다).
-                let wanted = matches!(pending, Some((_, dt)) if dt <= crate::xfer::PASTE_INJECT_WINDOW)
-                    && self.paste_auto;
-                // ★ Linux는 주입을 워커에서(10-05 · T-41 ④) — 결과를 기다리지 않으므로 실패는 로그로만 남는다.
-                #[cfg(target_os = "linux")]
-                let injected = {
-                    if wanted {
-                        self.paste.restore_and_paste_detached(as_, |r| {
-                            if let Err(e) = r {
-                                eprintln!(
-                                    "파일 공유: 받은 뒤 붙여넣기 실패 {e:?} — 클립보드에는 실려 있습니다"
-                                );
-                            }
-                        });
-                    }
-                    wanted
-                };
-                #[cfg(not(target_os = "linux"))]
-                let injected = wanted && self.paste.restore_and_paste(as_).is_ok();
-                if !injected {
-                    self.tray.notify(
-                        tr(lang, Msg::XferPanel),
-                        &tr(lang, Msg::NotifyFilesReady).replacen("{}", paste_key_label(), 1),
-                        false,
-                        "",
-                    );
-                }
-            }
+            // ★ 붙여넣기가 기다렸고 금방 끝났으면 주입 — 늦었으면 알림만(사용자는 이미 딴 데 있다).
+            //   주입도 알림도 **게시가 끝난 뒤** 워커가 루프에 청한다(12-25 — 게시가 UI 스레드 밖으로 갔다).
+            //   주입이 안 되면 알림으로 바꾼다([`Shell::paste_files_inject`]).
+            let wanted = matches!(pending, Some((_, dt)) if dt <= crate::xfer::PASTE_INJECT_WINDOW)
+                && self.paste_auto;
+            let after = if wanted {
+                AfterCached::Inject
+            } else {
+                AfterCached::Notify
+            };
+            let _ = self.publish_cached(item_id, as_, after);
         } else if let Some(why) = crate::xfer::with(|x| x.item_failure(item_id)).flatten() {
             eprintln!(
                 "파일 공유: 받기 실패 — {why} · 조치: 패널에서 재시도하거나 원본 기기를 확인하세요"
@@ -2785,6 +2840,13 @@ impl Shell {
             };
             crate::syncitem::png_reps(&png)
         };
+        // ★ 게시는 UI 스레드 밖에서(12-25 · T-107) — Linux만 종전대로(되읽히지 않아 게시 직후 직접 넣어야 한다).
+        #[cfg(not(target_os = "linux"))]
+        {
+            self.own_image = Some(((w, h), Instant::now()));
+            publish_picked(reps, format!("이미지로 복사: {w}×{h}"), None);
+        }
+        #[cfg(target_os = "linux")]
         match nclip_plat::clipboard::set_reps(&reps) {
             Ok(n) => {
                 println!("이미지로 복사: {w}×{h} — 표현 {n}개 게시");
@@ -3190,6 +3252,9 @@ impl ApplicationHandler<ShellEvent> for Shell {
                 _ => self.toggle_popup(el),
             },
             ShellEvent::RestoreClipboard(id) => self.restore_clipboard(id),
+            ShellEvent::PastePlainInject(id) => self.paste_plain_inject(id),
+            ShellEvent::PasteFilesInject(as_) => self.paste_files_inject(as_),
+            ShellEvent::FilesReady => self.notify_files_ready(),
             ShellEvent::PasteAfterClose(as_) => self.paste_now(as_),
             ShellEvent::PasteStack { ids, as_, newline } => self.paste_stack(&ids, as_, newline),
             // ★ 연결 표시(09-04) — 릴레이 이벤트든 LAN 세션 변화(SyncTick)든 **같은 판정**으로 갱신:
@@ -3621,7 +3686,7 @@ pub(crate) fn run() {
         let proxy = el.create_proxy();
         if test_isolated() {
             println!(
-                "시험 격리: 켜짐(NEXA_CLIP_TEST_ISOLATE) — 실제 클립보드를 읽지도 쓰지도 않습니다(감시 스냅숏 버림 · 수신 게시 생략)"
+                "시험 격리: 켜짐(NEXA_CLIP_TEST_ISOLATE) — 실제 클립보드 내용을 이력에 들이지 않고 클립보드에 쓰지도 않습니다(감시가 읽은 스냅숏은 버림 · 수신 게시 생략)"
             );
         }
         match watch.start(Box::new(move |snap| {

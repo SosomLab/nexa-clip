@@ -590,6 +590,22 @@ impl FileStore {
         if self.write_errs != errs {
             return;
         }
+        // ★ 새 세그먼트가 **디스크에 닿은 뒤에만** 옛것을 지운다(12-25 · T-105) — 쓰기가 성공해도 아직 OS 캐시에만
+        //   있을 수 있고, 그 상태에서 옛것을 지운 직후 전원이 나가면 둘 다 없다. 항목이 없어 새 파일이 안 생긴
+        //   경우(빈 이력)는 지울 것만 지운다. 레코드마다의 동기화는 하지 않는다 — 캡처마다 UI 스레드에서 디스크를
+        //   기다리게 되고, 찢긴 꼬리는 재생이 그 한 건만 버리므로 잃는 것은 마지막 몇 건뿐이다.
+        let new_seg = self.seg_path(self.seg_no);
+        if new_seg.exists() {
+            // 읽기 전용 핸들로는 Windows에서 동기화가 거부된다 — 쓰기 핸들로 연다.
+            let synced = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&new_seg)
+                .and_then(|f| f.sync_all());
+            if let Err(e) = synced {
+                self.fail("동기화", &e);
+                return;
+            }
+        }
         for p in old {
             if torn.contains(&p) {
                 let _ = std::fs::rename(&p, p.with_extension("bad"));
