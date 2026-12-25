@@ -224,6 +224,8 @@ unsafe fn pasteboard() -> Id {
 /// 늦게 주는 동안 잠금을 쥐고 있으면 그 사이 고른 항목의 게시가 밀린다.
 #[must_use]
 pub fn read_text() -> Option<String> {
+    // 읽기끼리는 겹치지 않는다([`crate::clipboard::read_serial`]) — 감시가 읽는 중이면 잠깐만 기다리고 포기한다.
+    let _read = crate::clipboard::read_serial_within(crate::clipboard::TEXT_LOCK_MS)?;
     // SAFETY: nil은 전부 검사한다. 항목·타입은 retain해 잠금 밖에서 쓰고 짝 맞춰 놓는다.
     let text = unsafe {
         let pool = objc_autoreleasePoolPush();
@@ -286,6 +288,9 @@ pub fn read_text() -> Option<String> {
 /// `true`(메뉴를 살려 두고, 붙여넣기 때 다시 판정한다 — 없는 것으로 단정하지 않는다).
 #[must_use]
 pub fn has_text() -> bool {
+    let Some(_read) = crate::clipboard::read_serial_within(crate::clipboard::TEXT_LOCK_MS) else {
+        return true;
+    };
     let Some(_serial) = crate::clipboard::clip_serial_within(crate::clipboard::TEXT_LOCK_MS) else {
         return true;
     };
@@ -669,6 +674,11 @@ unsafe fn read_once(
     waited_ms: &mut u128,
     slowest: &mut Option<(String, u128)>,
 ) -> Option<(ClipSnapshot, bool)> {
+    // ★ 읽기끼리는 겹치지 않는다(12-26) — 목록부터 마지막 타입까지 이 잠금을 쥔다. 쓰는 쪽은 이 잠금과
+    //   무관하다(주인을 기다리는 동안에도 게시는 바로 된다). 기다린 시간은 읽기 시간에서 뺀다.
+    let lock_t0 = std::time::Instant::now();
+    let _read = crate::clipboard::read_serial();
+    *waited_ms += lock_t0.elapsed().as_millis();
     unsafe {
         let pb = pasteboard();
         if pb.is_null() {
@@ -762,6 +772,7 @@ fn types_sig() -> u64 {
 
 /// 지금 파스텔보드의 타입 이름(항목 순서대로) — 내용에는 손대지 않는다.
 fn type_names() -> Vec<String> {
+    let _read = crate::clipboard::read_serial();
     let _serial = crate::clipboard::clip_serial();
     // SAFETY: nil은 전부 검사한다. 반환 객체는 autorelease — 풀을 짝 맞춰 닫는다.
     unsafe {
@@ -1272,27 +1283,47 @@ mod tests {
             }
             n
         });
-        let (mut whole, mut dropped) = (0u64, 0u64);
-        while std::time::Instant::now() < until {
-            let Some((snap, moved)) = read_tracked() else {
-                continue;
-            };
-            if moved {
-                dropped += 1;
-                continue;
+        // ★ 읽는 쪽도 여럿이다(12-26) — 감시 읽기 둘 + 화면 쪽 평문 읽기 하나. 읽기 잠금
+        //   ([`crate::clipboard::read_serial`])이 없으면 이 시험은 몇 초 안에 죽는다(NSPasteboard 타입 캐시).
+        let reader = move || {
+            let (mut whole, mut dropped) = (0u64, 0u64);
+            while std::time::Instant::now() < until {
+                let Some((snap, moved)) = read_tracked() else {
+                    continue;
+                };
+                if moved {
+                    dropped += 1;
+                    continue;
+                }
+                whole += 1;
+                let tag = snap.reps.first().and_then(|r| r.data.first().copied());
+                assert_eq!(snap.reps.len(), 3, "온전한 스냅숏은 표현 셋을 다 담는다");
+                for r in &snap.reps {
+                    assert!(!r.data.is_empty(), "온전한 스냅숏에 빈 표현({})", r.format);
+                    assert!(
+                        r.data.iter().all(|b| Some(*b) == tag),
+                        "한 스냅숏에 두 쓰기의 내용이 섞였다({})",
+                        r.format
+                    );
+                }
             }
-            whole += 1;
-            let tag = snap.reps.first().and_then(|r| r.data.first().copied());
-            assert_eq!(snap.reps.len(), 3, "온전한 스냅숏은 표현 셋을 다 담는다");
-            for r in &snap.reps {
-                assert!(!r.data.is_empty(), "온전한 스냅숏에 빈 표현({})", r.format);
-                assert!(
-                    r.data.iter().all(|b| Some(*b) == tag),
-                    "한 스냅숏에 두 쓰기의 내용이 섞였다({})",
-                    r.format
-                );
+            (whole, dropped)
+        };
+        let second = std::thread::spawn(reader);
+        let texts = std::thread::spawn(move || {
+            let mut n = 0u64;
+            while std::time::Instant::now() < until {
+                let _ = has_text();
+                let _ = read_text();
+                let _ = types_sig();
+                n += 1;
             }
-        }
+            n
+        });
+        let (w1, d1) = reader();
+        let (w2, d2) = second.join().expect("읽는 스레드");
+        let (whole, dropped) = (w1 + w2, d1 + d2);
+        assert!(texts.join().expect("평문 읽는 스레드") > 0);
         let writes = writer.join().expect("쓰는 스레드");
         eprintln!(
             "hammer {secs}s: 쓰기 {writes} · 온전한 읽기 {whole} · 바뀌어 버린 읽기 {dropped}"

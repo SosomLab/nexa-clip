@@ -240,6 +240,44 @@ pub(crate) fn clip_serial_within(ms: u64) -> Option<std::sync::MutexGuard<'stati
     }
 }
 
+/// ★ 파스텔보드 **읽기끼리**의 직렬화(12-26 · T-111) — [`clip_serial`]과 별개의 잠금이다.
+///
+/// `NSPasteboard`는 두 스레드가 동시에 읽으면 죽는다: 타입 목록·데이터를 청할 때마다 객체 안의 타입
+/// 캐시를 고치는데(`-[NSPasteboard _updateTypeCacheIfNeeded]`) 그 캐시에 잠금이 없다. 실측(전용 파스텔보드 ·
+/// 읽는 스레드 둘 + 쓰는 스레드 하나 · 30초 × 4벌): 4벌 모두 SIGABRT/SIGILL.
+///
+/// 감시 읽기가 데이터를 [`clip_serial`] 밖에서 청하게 된 뒤로(79df2d8 — 쓰기가 읽기 뒤에 줄 서지 않게),
+/// 입력란의 평문 읽기와 감시 읽기가 겹칠 틈이 있었다. 읽는 쪽은 전부 이 잠금을 먼저 쥔다(순서: 이 잠금 →
+/// `clip_serial`). **쓰는 쪽은 쥐지 않는다** — 주인을 기다리는 읽기 뒤에 게시가 줄 서지 않게 하려는 것이고,
+/// 쓰기 하나 + 읽기 하나의 겹침은 같은 시험에서 죽지 않았다(30초 × 6벌).
+#[cfg(target_os = "macos")]
+static MAC_READ: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// 읽기 잠금 — 끝까지 기다린다(감시 스레드용).
+#[cfg(target_os = "macos")]
+pub(crate) fn read_serial() -> std::sync::MutexGuard<'static, ()> {
+    MAC_READ
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// 읽기 잠금 — `ms`까지만 기다린다(화면 쪽 읽기용 · 감시가 주인을 기다리는 중이면 `None`).
+#[cfg(target_os = "macos")]
+pub(crate) fn read_serial_within(ms: u64) -> Option<std::sync::MutexGuard<'static, ()>> {
+    let until = std::time::Instant::now() + std::time::Duration::from_millis(ms);
+    loop {
+        match MAC_READ.try_lock() {
+            Ok(g) => return Some(g),
+            Err(std::sync::TryLockError::Poisoned(p)) => return Some(p.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => {}
+        }
+        if std::time::Instant::now() >= until {
+            return None;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
 #[cfg(windows)]
 // Win32 타입 이름은 원문 그대로(MSDN 대조) — FFI 선언부에 한해 린트를 끈다.
 #[allow(clippy::upper_case_acronyms)]
