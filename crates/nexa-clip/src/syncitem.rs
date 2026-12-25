@@ -99,11 +99,19 @@ fn is_png(fmt: &str) -> bool {
     matches!(fmt, "PNG" | "public.png" | "image/png")
 }
 
+/// PNG 파일 머리말(8바이트)로 시작하는가.
+fn is_png_data(data: &[u8]) -> bool {
+    data.starts_with(b"\x89PNG\r\n\x1a\n")
+}
+
 /// 이미지 표현 → PNG 바이트(PNG가 있으면 그대로 · DIB/BMP는 디코드 후 인코드 · 긴 변 상한).
 fn png_of(reps: &[RawRep]) -> Option<Vec<u8>> {
+    // ★ 이름만 PNG인 것은 보내지 않는다(12-26) — 원격 데스크톱 클립보드에서 읽은 "PNG"가 무압축 덩어리
+    //   (7.6MB · PNG 머리말 없음)였던 실측. 받는 쪽은 그것을 그림으로 못 열고, 큰 덩어리만 기기마다 간다.
+    //   머리말이 맞지 않으면 아래 비트맵 경로로 다시 만든다.
     if let Some(r) = reps
         .iter()
-        .find(|r| is_png(&r.format) && !r.data.is_empty())
+        .find(|r| is_png(&r.format) && is_png_data(&r.data))
     {
         return Some(r.data.clone());
     }
@@ -382,6 +390,22 @@ mod tests {
         assert_eq!(d[1].1, "안녕".as_bytes());
         assert_eq!(decode(b"NOPE"), None);
         assert_eq!(decode(&e[..10]), None, "잘림 = None");
+    }
+
+    /// ★ 이름만 PNG인 덩어리는 그림으로 보내지 않는다(12-26 — 원격 데스크톱에서 읽은 7.6MB "PNG"의 재현).
+    #[test]
+    fn png_named_blob_without_png_header_is_not_sent() {
+        let rep = |fmt: &str, data: &[u8]| RawRep {
+            format: fmt.to_string(),
+            data: data.to_vec(),
+        };
+        assert_eq!(from_reps(&[rep("PNG", &[0u8; 4096])]), None);
+        assert_eq!(from_reps(&[rep("public.png", b"II*\0not-a-png")]), None);
+        // 머리말이 맞으면 종전대로 그대로 싣는다.
+        let real = b"\x89PNG\r\n\x1a\nrest";
+        let p = from_reps(&[rep("PNG", real)]).expect("payload");
+        let d = decode(&p).expect("decode");
+        assert_eq!(d, vec![("image/png".to_string(), real.to_vec())]);
     }
 
     #[test]

@@ -1446,6 +1446,114 @@ fn image_preview<R: RepInfo>(thumb: Option<ThumbInfo>, kept: &[R]) -> Preview {
     }
 }
 
+/// 원격 데스크톱의 클립보드 중계 프로그램인가(12-26) — 출처 앱 이름으로 본다.
+///
+/// Windows = `rdpclip`(접속을 받는 쪽) · `mstsc`/`msrdc`(접속하는 쪽) · macOS = "Windows App"(옛 이름
+/// "Microsoft Remote Desktop"). 이들이 올린 내용은 **청할 때마다 원격 채널로 건너온다** — 그림은 무압축으로.
+#[must_use]
+pub fn is_remote_desktop_app(name: &str) -> bool {
+    ["rdpclip", "mstsc", "msrdc"]
+        .iter()
+        .any(|n| name.eq_ignore_ascii_case(n))
+        || matches!(name, "Windows App" | "Microsoft Remote Desktop")
+}
+
+/// `names[idx]`가 **앞에 이미 있는 그림과 같은 그림의 다른 포장**인가(12-26) — 그렇다면 읽지 않는다.
+///
+/// - `CF_DIB` ⇄ `CF_DIBV5`: 둘 다 무압축 비트맵이고 앱이 하나만 올려도 OS가 나머지를 지어낸다. 열거 순서상
+///   **뒤에 나온 쪽**을 건너뛴다(앱이 올린 것이 먼저 · OS가 지어낸 것이 뒤).
+/// - `public.tiff`: 같은 항목에 `public.png`가 있으면 건너뛴다(mac 화면 캡처·원격 데스크톱은 둘 다 올린다).
+///
+/// 종전에는 전부 읽었다 — 원격 데스크톱 클립보드에서는 형식 하나가 곧 그림 한 장의 무압축 전송이라
+/// 화면 캡처 한 번에 같은 그림이 두세 번 건너왔다(2048×1240 = 한 번에 10MB · 4K = 33MB).
+#[must_use]
+pub fn redundant_image(names: &[&str], idx: usize) -> bool {
+    let Some(&name) = names.get(idx) else {
+        return false;
+    };
+    match name {
+        "CF_DIB" => names[..idx].contains(&"CF_DIBV5"),
+        "CF_DIBV5" => names[..idx].contains(&"CF_DIB"),
+        "public.tiff" => names.contains(&"public.png"),
+        _ => false,
+    }
+}
+
+/// 글·파일 없이 **그림만** 든 표현 목록인가(12-26 · 이름만 본다 — 내용을 읽기 전에 판정하는 용도).
+#[must_use]
+pub fn image_only(names: &[&str]) -> bool {
+    let is_img = |n: &str| {
+        matches!(
+            n,
+            "CF_DIB"
+                | "CF_DIBV5"
+                | "CF_BITMAP"
+                | "PNG"
+                | "public.png"
+                | "public.tiff"
+                | "image/png"
+                | "image/bmp"
+        )
+    };
+    let is_other = |n: &str| {
+        crate::is_plain_format(n)
+            || matches!(
+                n,
+                "CF_HDROP" | "HTML Format" | "Rich Text Format" | "public.html" | "public.rtf"
+            )
+            || n == "public.file-url"
+    };
+    names.iter().any(|n| is_img(n)) && !names.iter().any(|n| is_other(n))
+}
+
+#[cfg(test)]
+mod rdp_tests {
+    use super::*;
+
+    #[test]
+    fn remote_desktop_apps_by_name() {
+        for n in ["rdpclip", "RDPCLIP", "mstsc", "Windows App"] {
+            assert!(is_remote_desktop_app(n), "{n}");
+        }
+        for n in ["Greenshot", "explorer", "Windows Terminal"] {
+            assert!(!is_remote_desktop_app(n), "{n}");
+        }
+    }
+
+    /// 무압축 두 종류는 **먼저 나온 것만** 읽는다 — 어느 쪽이 먼저든.
+    #[test]
+    fn later_of_two_bitmaps_is_redundant() {
+        let a = ["PNG", "CF_DIB", "CF_BITMAP", "CF_DIBV5"];
+        assert!(!redundant_image(&a, 0));
+        assert!(!redundant_image(&a, 1));
+        assert!(!redundant_image(&a, 2));
+        assert!(redundant_image(&a, 3));
+        let b = ["CF_DIBV5", "CF_DIB"];
+        assert!(
+            !redundant_image(&b, 0),
+            "알파가 있는 쪽이 먼저면 그것을 읽는다"
+        );
+        assert!(redundant_image(&b, 1));
+        assert!(!redundant_image(&["CF_DIB"], 0), "하나뿐이면 읽는다");
+    }
+
+    #[test]
+    fn tiff_is_redundant_only_beside_png() {
+        assert!(redundant_image(&["public.tiff", "public.png"], 0));
+        assert!(!redundant_image(&["public.tiff", "public.png"], 1));
+        assert!(!redundant_image(&["public.tiff"], 0), "TIFF뿐이면 읽는다");
+    }
+
+    #[test]
+    fn image_only_ignores_text_and_files() {
+        assert!(image_only(&["CF_DIB", "CF_DIBV5"]));
+        assert!(image_only(&["public.tiff", "public.png"]));
+        assert!(!image_only(&["CF_UNICODETEXT", "CF_DIB"]));
+        assert!(!image_only(&["CF_HDROP"]));
+        assert!(!image_only(&["Terminal Services Private Data"]));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

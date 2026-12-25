@@ -416,6 +416,18 @@ unsafe fn timed_data(
     data
 }
 
+/// 타입 배열에 `public.png`가 있는가(이름만 본다).
+///
+/// # Safety
+/// `types`는 살아 있는 `NSArray<NSString>`이고 `n`은 그 개수여야 한다. autorelease 풀 안에서 부른다.
+unsafe fn has_png(types: Id, n: usize) -> bool {
+    (0..n).any(|k| {
+        // SAFETY: 호출자가 보장한 범위 안의 색인.
+        unsafe { ns_string(send1_idx(types, b"objectAtIndex:\0", k)) }
+            .is_some_and(|s| s == "public.png")
+    })
+}
+
 /// # Safety
 /// autorelease 풀 안에서 불러야 한다.
 unsafe fn read_snapshot_inner(slowest: &mut Option<(String, u128)>) -> Option<ClipSnapshot> {
@@ -456,12 +468,22 @@ unsafe fn read_snapshot_inner(slowest: &mut Option<(String, u128)>) -> Option<Cl
                 continue;
             }
             let type_n = send0_int(types, b"count\0") as usize;
+            // 건너뛴 TIFF(타입 객체)와, 이 항목의 PNG를 실제로 읽었는가.
+            let mut tiff_skipped: Option<Id> = None;
+            let mut png_read = false;
             for j in 0..type_n {
                 let t = send1_idx(types, b"objectAtIndex:\0", j);
                 let Some(name) = ns_string(t) else { continue };
                 // ⚠️ 표식이 있으면 **이름만** 담는다(fail-closed — 내용을 읽지 않는다).
                 //   지연 제공(promised) 타입이 nil을 주면 그것도 이름만 남긴다 —
                 //   Windows의 핸들 포맷과 같은 취급이다(분류는 이름만 본다).
+                // ★ 같은 항목에 PNG가 있으면 TIFF는 읽지 않는다(12-26) — 같은 그림의 무압축판이다. 원격
+                //   데스크톱("Windows App")이 올린 것이면 청할 때마다 그림 한 장이 원격 채널을 건너온다.
+                //   PNG가 비어서 오면(지연 제공 실패) 아래에서 TIFF를 마저 읽는다.
+                if !concealed && name == "public.tiff" && has_png(types, type_n) {
+                    tiff_skipped = Some(t);
+                    continue;
+                }
                 let mut data = if concealed {
                     Vec::new()
                 } else {
@@ -470,6 +492,12 @@ unsafe fn read_snapshot_inner(slowest: &mut Option<(String, u128)>) -> Option<Cl
                 if name == "public.file-url" && !data.is_empty() {
                     data = resolve_file_url(&data).unwrap_or(data);
                 }
+                png_read |= name == "public.png" && !data.is_empty();
+                reps.push(RawRep { format: name, data });
+            }
+            if let Some(t) = tiff_skipped.filter(|_| !png_read) {
+                let name = String::from("public.tiff");
+                let data = timed_data(item, t, &name, slowest).unwrap_or_default();
                 reps.push(RawRep { format: name, data });
             }
         }
@@ -520,6 +548,11 @@ unsafe fn read_snapshot_inner(slowest: &mut Option<(String, u128)>) -> Option<Cl
 /// 항목 순서대로 타입 이름을 이어 해시한다 — [`names_fp`]로 스냅숏의 표현 이름과 견줄 수 있다.
 /// 같은 내용이 계속 다시 올라오는 폭주에서 "읽기 전에" 같은 종류인지 보는 데 쓴다.
 fn types_sig() -> u64 {
+    names_fp(type_names().iter().map(String::as_str))
+}
+
+/// 지금 파스텔보드의 타입 이름(항목 순서대로) — 내용에는 손대지 않는다.
+fn type_names() -> Vec<String> {
     let _serial = crate::clipboard::clip_serial();
     // SAFETY: nil은 전부 검사한다. 반환 객체는 autorelease — 풀을 짝 맞춰 닫는다.
     unsafe {
@@ -551,7 +584,7 @@ fn types_sig() -> u64 {
             }
         }
         objc_autoreleasePoolPop(pool);
-        names_fp(names.iter().map(String::as_str))
+        names
     }
 }
 
@@ -724,6 +757,16 @@ fn poll_loop(sink: &Sink) {
                 idle_ticks = 0;
                 continue;
             }
+        }
+        // ★ 방금 동기화로 받은 그림이 원격 데스크톱 클립보드로 돌아온 것은 읽지 않는다(12-26 ·
+        //   [`crate::watch::rdp_echo_due`]) — 읽으면 그림이 무압축으로 원격 채널을 건너오고 그동안 세션이 멎는다.
+        if !own && crate::watch::rdp_echo_due(frontmost_app, type_names) {
+            eprintln!(
+                "[diag] 원격 데스크톱 클립보드의 그림 — 방금 동기화로 받은 그림이라 읽지 않음(changeCount {cc})"
+            );
+            last = cc;
+            idle_ticks = 0;
+            continue;
         }
         diag(&format!("changeCount {last} → {cc}"));
         // ★ 남의 복사는 바로 읽지 않고 잠깐 양보한다(12-25) — 우리가 먼저 전 타입을 청하면 붙여넣으려는

@@ -409,8 +409,15 @@ pub fn read_snapshot() -> Option<ClipSnapshot> {
         //   `GetClipboardData`는 지연 렌더링을 일으키지만 복사는 아니다(렌더 비용은 종전과 같다).
         //   ★ 포맷마다 **한 번만** 청한다(12-25) — 받은 핸들을 2단에서 그대로 읽는다([`probe_format`]).
         let mut plan: Vec<(u32, HANDLE, SizeOnly)> = Vec::new();
-        for (fmt, name) in &formats {
+        for (i, (fmt, name)) in formats.iter().enumerate() {
             let fmt = *fmt;
+            // ★ 같은 그림의 다른 포장은 청하지 않는다(12-26) — `CF_DIB`·`CF_DIBV5`는 둘 다 무압축이고 하나만
+            //   올려도 OS가 나머지를 지어낸다. 원격 데스크톱 클립보드에서는 청할 때마다 그림 한 장이
+            //   무압축으로 건너온다(화면 캡처 한 번에 10~33MB씩 두 번 → 그동안 그 세션이 멎는다).
+            if nclip_core::capture::redundant_image(&names, i) {
+                diag(&format!("같은 그림의 다른 형식 — 건너뜀({name})"));
+                continue;
+            }
             // ★ Excel 행·열 전체 복사 — 그림 표현을 청하면 Excel이 "그림이 너무 커서
             //   잘립니다"를 띄운다(10-04 실기). 상한 이내의 일반 범위에서 벡터 그림만 청한다.
             if nclip_core::capture::skip_render(&names, name, link.as_deref()) {
@@ -568,6 +575,28 @@ fn is_self_write() -> bool {
     // SAFETY: 인자 없는 조회 호출.
     let seq = unsafe { GetClipboardSequenceNumber() };
     seq != 0 && (seq == SELF_SEQ.load(Relaxed) || seq == SELF_SEQ_PREV.load(Relaxed))
+}
+
+/// 방금 동기화로 받은 그림이 **원격 데스크톱 클립보드로 돌아온 것**인가(12-26 · [`crate::watch::rdp_echo_due`]).
+///
+/// 클립보드를 열지 않는다 — 주인 프로세스 이름과 `IsClipboardFormatAvailable`만 본다.
+fn rdp_echo() -> bool {
+    const PROBE: [(u32, &str); 6] = [
+        (8, "CF_DIB"),
+        (17, "CF_DIBV5"),
+        (2, "CF_BITMAP"),
+        (13, "CF_UNICODETEXT"),
+        (1, "CF_TEXT"),
+        (15, "CF_HDROP"),
+    ];
+    crate::watch::rdp_echo_due(owner_app, || {
+        PROBE
+            .iter()
+            // SAFETY: 인자 하나짜리 조회 호출 — 클립보드를 열지 않는다.
+            .filter(|(f, _)| unsafe { IsClipboardFormatAvailable(*f) } != 0)
+            .map(|(_, n)| (*n).to_string())
+            .collect()
+    })
 }
 
 /// 같은 번호가 연달아 빈 것으로 읽힌 횟수 → 하트비트가 읽지 않고 넘길 횟수(12-25).
@@ -743,7 +772,21 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
         unsafe {
             KillTimer(hwnd, YIELD_TIMER_ID);
             YIELD_ARMED.with(|c| c.set(false));
-            deliver_or_retry(hwnd, !is_self_write());
+            let own = is_self_write();
+            // ★ 방금 받은 그림이 원격 데스크톱 클립보드로 돌아온 것은 **읽지 않는다**(12-26) — 읽으면 그림이
+            //   무압축으로 원격 채널을 건너오고 그동안 세션이 멎는다. 번호만 "처리함"으로 올린다.
+            if !own && rdp_echo() {
+                let seq = u64::from(GetClipboardSequenceNumber());
+                LAST_SEQ.with(|c| c.set(seq));
+                KillTimer(hwnd, RETRY_TIMER_ID);
+                RETRIES_LEFT.with(|c| c.set(0));
+                eprintln!(
+                    "[diag {}] 원격 데스크톱 클립보드의 그림 — 방금 동기화로 받은 그림이라 읽지 않음(seq {seq})",
+                    now_hms()
+                );
+                return 0;
+            }
+            deliver_or_retry(hwnd, !own);
         }
         return 0;
     }
