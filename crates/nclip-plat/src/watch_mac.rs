@@ -980,6 +980,12 @@ fn rescue_loop(sink: &dyn Fn(ClipSnapshot)) {
         if since.elapsed() < std::time::Duration::from_millis(RESCUE_AFTER_MS) {
             continue;
         }
+        // 방금 바뀐 내용은 잠깐 양보한다 — 앱이 형식을 나눠 올리는 중일 수 있다(번호가 또 움직이면 다음 바퀴에).
+        //   첫 구조는 이미 [`RESCUE_AFTER_MS`]를 기다렸지만, 붙들린 동안의 둘째 복사부터는 이 양보뿐이다.
+        std::thread::sleep(std::time::Duration::from_millis(YIELD_MS));
+        if change_count() != cc {
+            continue;
+        }
         let t0 = std::time::Instant::now();
         let got = pbread_child(RESCUE_READ_MS, cc);
         // 그 사이 감시가 풀려났다 — 감시가 직접 읽는다(넘기면 같은 내용이 두 번 간다).
