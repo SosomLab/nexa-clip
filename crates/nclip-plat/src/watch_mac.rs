@@ -181,7 +181,7 @@ pub fn read_text() -> Option<String> {
         let ty = send1(
             cls(b"NSString\0"),
             b"stringWithUTF8String:\0",
-            b"public.utf8-plain-text\0"
+            c"public.utf8-plain-text"
                 .as_ptr()
                 .cast::<core::ffi::c_void>()
                 .cast_mut(),
