@@ -27,6 +27,50 @@
 
 use nclip_core::{ClipSnapshot, ClipboardWatch, WatchCapability, WatchError};
 
+/// 동기화로 **그림을 받은** 마지막 시각(12-26 · [`note_remote_image`]).
+static REMOTE_IMG_AT: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+
+/// 그림을 받은 뒤 이만큼(ms) 안에 원격 데스크톱이 올린 그림은 **읽지 않는다**([`rdp_echo_due`]).
+pub const RDP_ECHO_MS: u64 = 10_000;
+
+/// 셸이 **동기화로 그림 항목을 받았을 때** 부른다(12-26).
+///
+/// 같은 그림이 곧 원격 데스크톱 클립보드로도 돌아온다(맥에서 RDP로 붙은 Windows가 그 그림을 받아
+/// 게시 → 원격 데스크톱이 그 클립보드를 다른 세션들에 다시 알림). 감시가 그것을 읽으면 그림 한 장이
+/// 무압축으로 원격 채널을 건너오고, 그동안 그 세션이 멎는다 — 이미 받은 그림이므로 읽을 이유가 없다.
+pub fn note_remote_image() {
+    if let Ok(mut g) = REMOTE_IMG_AT.lock() {
+        *g = Some(std::time::Instant::now());
+    }
+}
+
+/// 방금([`RDP_ECHO_MS`]) 그림을 받았고, 지금 클립보드가 **원격 데스크톱이 올린 그림뿐**인가 — 그렇다면
+/// 감시는 이번 변화를 읽지 않고 넘긴다. 이름만 본다(내용에는 손대지 않는다).
+///
+/// `owner`·`names`는 **방금 그림을 받았을 때만** 불린다 — 평소의 복사에는 조회 비용이 붙지 않는다.
+///
+/// ⚠️ Windows 전용이다 — macOS는 클립보드 **주인**을 알 길이 없고(맨 앞 창만 안다), 원격 데스크톱 창이
+/// 앞에 있는 동안 맥에서 직접 한 복사까지 건너뛰게 된다. mac은 읽는 양만 줄인다(PNG가 있으면 TIFF 생략).
+#[cfg(windows)]
+pub(crate) fn rdp_echo_due(
+    owner: impl FnOnce() -> Option<String>,
+    names: impl FnOnce() -> Vec<String>,
+) -> bool {
+    let recent = REMOTE_IMG_AT.lock().is_ok_and(|g| {
+        g.is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(RDP_ECHO_MS))
+    });
+    if !recent
+        || !owner()
+            .as_deref()
+            .is_some_and(nclip_core::capture::is_remote_desktop_app)
+    {
+        return false;
+    }
+    let names = names();
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    nclip_core::capture::image_only(&names)
+}
+
 /// 이 타깃의 감시 어댑터.
 ///
 /// 실물 구현 전이라 `start`는 실패하지만, **어떤 이유로 실패하는지**를 타입으로 말한다.

@@ -558,6 +558,12 @@ impl History {
         self.pending_echo = self.items.get(i).map(|it| it.fingerprint);
     }
 
+    /// 재적재 에코를 기다리는 중인가([`Self::expect_echo`] 뒤 · 다음 캡처가 올 때까지).
+    #[must_use]
+    pub fn echo_pending(&self) -> bool {
+        self.pending_echo.is_some()
+    }
+
     /// 상한 변경(설정 즉시 적용) — 넘치는 꼬리는 지금 잘린다(핀 제외).
     pub fn set_cap(&mut self, cap: usize) {
         self.cap = cap.max(1);

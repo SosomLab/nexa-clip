@@ -572,6 +572,9 @@ struct Shell {
     repeat_skips: u64,
     /// ★ 우리가 방금 게시한 그림의 크기·시각(10-04) — 다리가 다시 인코드해 올린 같은 그림을 흡수한다.
     own_image: Option<((u32, u32), Instant)>,
+    /// ★ 동기화로 방금 받은 그림의 크기·시각(12-26) — 같은 그림이 원격 데스크톱 클립보드로 돌아온 것을
+    ///   새 항목으로 넣지도 다시 보내지도 않는다([`RDP_ECHO_WINDOW`]).
+    recv_image: Option<((u32, u32), Instant)>,
     /// ★ 원격 항목 에코 차단(09-04) — 방금 적용한 항목의 페이로드 지문·시각. 감시가 우리
     ///   게시를 다시 잡아 승격시켜도 **되돌려 보내지 않는다**(핑퐁 방지).
     sync_skip: Option<(u64, std::time::Instant)>,
@@ -663,6 +666,14 @@ fn apply_cell_picture_limits(conf: &Settings) {
 
 /// 클립보드 다리가 복사 뒤 클립보드를 다시 쥐는 시간 창(10-04 실측 — VMware `vmware-user` 2~3초).
 const BRIDGE_ECHO_WINDOW: Duration = Duration::from_secs(5);
+
+/// ★ 받은 그림이 원격 데스크톱 클립보드로 돌아오는 것을 흡수하는 창(12-26).
+///
+/// 실측 = 받은 지 48초 뒤에 같은 그림(2048×1240)이 원격 데스크톱에서 다시 읽혀 새 항목으로 전파됐다
+/// (그 읽기 자체가 무압축 전송이라 느리다). 판정은 **출처가 원격 데스크톱 · 그림 · 가로×세로 같음**.
+/// 창 안에 같은 크기의 다른 그림을 원격 데스크톱으로 복사하면 그것도 걸린다 — 그 그림은 상대 기기의
+/// 동기화로 온다(상대에 이 프로그램이 없으면 한 번 더 복사해야 한다).
+const RDP_ECHO_WINDOW: Duration = Duration::from_secs(90);
 
 /// 순차 붙여넣기의 실행부 — 항목마다 게시 → 주입(→ 줄바꿈) → 쉼. 어느 스레드에서 돌려도 된다.
 fn run_stack(paste: &mut PlatformPaste, jobs: &[(u64, Vec<RawRep>)], as_: PasteAs, newline: bool) {
@@ -1853,6 +1864,9 @@ impl Shell {
         }
         if matches!(kind, K::Image | K::Object) && front.kind == K::Image {
             let dims = crate::main_win::parse_dims(label)?;
+            // ⚠️ mac은 같은 항목의 TIFF를 읽지 않게 돼(12-26) 다리가 PNG+TIFF로 다시 올려도 표현 수가 같게 온다 —
+            //   그 경우는 흡수하지 못한다(같은 그림이 한 번 더 생긴다). 조건을 `<=`로 풀면 같은 크기의 다른 그림
+            //   (연달아 찍은 전체 화면 캡처)을 고르거나 새로 찍을 때 그것이 버려지므로 풀지 않는다.
             if self.own_image.is_some_and(|(d, t)| d == dims && fresh(t))
                 && crate::main_win::parse_dims(&front.label) == Some(dims)
                 && front.reps.len() < reps.len()
@@ -2076,6 +2090,37 @@ impl Shell {
         //   가상 머신 클립보드 다리(VMware `vmware-user`)는 복사 몇 초 안에 클립보드를 **자기 것으로 다시
         //   쥔다**: 글은 평문만, 그림은 다시 인코드한 판으로. 그대로 받으면 같은 내용의 열화판이 새 항목이
         //   되어 대표를 빼앗고 상대 기기로도 간다. 직전 로컬 항목의 열화판이면 이력에 넣지 않는다.
+        let pic = matches!(
+            kind,
+            nclip_core::ClipKind::Image | nclip_core::ClipKind::Object
+        );
+        if remote.is_some() {
+            // ★ 그림을 받았다(12-26) — 감시에도 알린다(같은 그림이 원격 데스크톱 클립보드로 돌아오면 읽지 않는다).
+            if kind == nclip_core::ClipKind::Image {
+                if let Some(d) = crate::main_win::parse_dims(&label) {
+                    self.recv_image = Some((d, Instant::now()));
+                    nclip_plat::watch::note_remote_image();
+                }
+            }
+        } else if pic
+            // 우리 게시의 에코를 기다리는 중이면 건너뛰지 않는다 — mac은 출처가 맨 앞 창이라, 원격 데스크톱
+            // 창이 앞에 있으면 우리가 올린 그림도 출처가 그 이름으로 온다(승격이 일어나야 한다).
+            && !self.history.echo_pending()
+            && snap
+                .source_app
+                .as_deref()
+                .is_some_and(nclip_core::capture::is_remote_desktop_app)
+            && crate::main_win::parse_dims(&label).is_some_and(|d| {
+                self.recv_image
+                    .is_some_and(|(rd, t)| rd == d && t.elapsed() < RDP_ECHO_WINDOW)
+            })
+        {
+            println!(
+                "[{}] 캡처: 원격 데스크톱 클립보드로 돌아온 그림({label}) — 방금 동기화로 받은 그림과 크기가 같아 넣지 않음(전파 안 함)",
+                crate::diag::now_hms()
+            );
+            return;
+        }
         if remote.is_none() {
             if let Some(why) = self.bridge_echo(kind, &label, &snap.reps) {
                 println!(
@@ -3828,6 +3873,7 @@ pub(crate) fn run() {
         last_local: None,
         repeat_skips: 0,
         own_image: None,
+        recv_image: None,
         sync_skip: None,
         persisted: false,
         badge_side: 0,
