@@ -101,7 +101,8 @@ pub(crate) fn pre_thumb(reps: &[RawRep]) -> crate::capq::PreThumb {
     let gen = PRE_GEN.load(Relaxed);
     let made = Some(make_thumb(reps));
     // 만드는 사이에 잊으라는 요청이 왔으면 남기지 않는다(이 한 건에는 그대로 쓴다 — 셸이 받아 판정한다).
-    if PRE_GEN.load(Relaxed) == gen {
+    //   만들지 못한 것(디코드 실패 · 시한)도 남기지 않는다 — 같은 그림이 다시 오면 다시 해 본다.
+    if PRE_GEN.load(Relaxed) == gen && matches!(made, Some(Some(_))) {
         *lock() = Some((fp, made.clone()));
     }
     made
@@ -244,26 +245,32 @@ pub(crate) fn hand_remote(
     }
 }
 
-/// 섬네일 원천 표현들의 표본 지문 — 이름 · 길이 · 앞뒤 4KB(같은 그림인지 싸게 본다).
+/// 섬네일 원천 표현들의 지문 — 이름 · 길이 · **바이트 전부**(준비 스레드에서 돈다 · 8바이트씩).
+///
+/// ★ 표본(앞뒤 4KB)만 보면 안 된다(12-26 판독) — 무압축 그림(Windows `CF_DIB` · Linux `image/bmp`)은 해상도가
+/// 같으면 길이가 같고, 앞뒤 4KB는 맨 아랫줄·맨 윗줄의 일부일 뿐이다. 같은 화면을 연달아 캡처하면(작업 표시줄 ·
+/// 창 테두리가 그대로) 표본이 같아져 둘째 그림에 첫째 그림의 섬네일이 붙는다.
 fn thumb_source_fp(reps: &[RawRep]) -> u64 {
-    const EDGE: usize = 4096;
+    const M: u64 = 0x9e37_79b9_7f4a_7c15;
     let mut h = 0xcbf2_9ce4_8422_2325u64;
-    let mut eat = |bytes: &[u8]| {
-        for &b in bytes {
-            h ^= u64::from(b);
-            h = h.wrapping_mul(0x0100_0000_01b3);
+    let mut eat = |b: &[u8]| {
+        let mut words = b.chunks_exact(8);
+        for w in &mut words {
+            let v = u64::from_le_bytes([w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]]);
+            h = (h ^ v).wrapping_mul(M);
+            h ^= h >> 32;
         }
+        for &x in words.remainder() {
+            h = (h ^ u64::from(x)).wrapping_mul(M);
+            h ^= h >> 32;
+        }
+        h = (h ^ (b.len() as u64) ^ 0xff00_0000_0000_0000).wrapping_mul(M);
+        h ^= h >> 32;
     };
     for i in nclip_core::capture::thumbnail_sources(reps) {
         let r = &reps[i];
         eat(r.format.as_bytes());
-        eat(&(r.data.len() as u64).to_le_bytes());
-        if r.data.len() <= EDGE * 2 {
-            eat(&r.data);
-        } else {
-            eat(&r.data[..EDGE]);
-            eat(&r.data[r.data.len() - EDGE..]);
-        }
+        eat(&r.data);
     }
     h
 }
@@ -4298,6 +4305,22 @@ mod tests {
 
     /// ★ 이력에서 빠진 항목은 검색 색인·섬네일 캐시에서도 빠진다(12-11 — 상한 축출 길이 색인을 안 지워
     ///   장기 실행에서 색인이 캡처 누계만큼 자랐다).
+    /// 무압축 그림 둘 — 길이와 앞뒤 4KB가 같고 가운데만 다르다. 지문은 달라야 한다(앞 그림의 섬네일이 붙지 않게).
+    #[test]
+    fn thumb_source_fp_sees_the_middle_of_same_sized_pictures() {
+        let pic = |mid: u8| {
+            let mut data = vec![0x11u8; 64 * 1024];
+            data[32 * 1024] = mid;
+            vec![RawRep {
+                format: "public.png".into(),
+                data,
+            }]
+        };
+        assert!(!nclip_core::capture::thumbnail_sources(&pic(1)).is_empty());
+        assert_ne!(thumb_source_fp(&pic(1)), thumb_source_fp(&pic(2)));
+        assert_eq!(thumb_source_fp(&pic(3)), thumb_source_fp(&pic(3)));
+    }
+
     #[test]
     fn forget_side_tables_drops_index_and_thumb() {
         let idx = crate::search_index::new_index();

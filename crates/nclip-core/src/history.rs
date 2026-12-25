@@ -664,6 +664,9 @@ impl History {
         //   항목의 것이고 바이트까지 같을 때만 — 남의 재게시(다음 장면 판정)는 건드리지 않는다.
         if let Some(front) = self.items.front_mut() {
             if self.pending_echo == Some(front.fingerprint)
+                // 출처 축이 같을 때만 — 같은 내용을 다른 기기가 보낸 것은 그 기기의 항목이다(에코가 아니다).
+                && remote_origin(front.source_app.as_deref())
+                    == remote_origin(snap.source_app.as_deref())
                 && front.is_loaded()
                 && same_content(&front.reps, &snap.reps)
             {
