@@ -801,6 +801,27 @@ static INJECT_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::Atomic
 /// 주입을 기다리는 상한(ms) — 주입은 보통 0.3초 안에 끝난다. 넘으면 표지를 내리고 진행한다(영영 서지 않게).
 const INJECT_WAIT_MS: u64 = 1000;
 
+/// 마지막 붙여넣기 키 주입이 끝난 시각(12-25 · T-109) — 대상 앱은 키를 **받은 뒤에** 클립보드를 읽는다.
+static INJECT_DONE: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
+/// 키 주입 뒤 다음 게시까지 두는 여유(ms) — 대상 앱이 방금 보낸 붙여넣기를 처리할 시간.
+/// 순차 붙여넣기(`run_stack`)가 항목 사이에 두는 간격과 같은 값(실측 보수치).
+const INJECT_SETTLE_MS: u64 = 160;
+
+/// 주입이 끝났다고 적는다 — 기다리던 게시가 풀리되, [`INJECT_SETTLE_MS`]가 지난 뒤에 올라간다.
+fn note_inject_done() {
+    *INJECT_DONE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Instant::now());
+    INJECT_PENDING.store(false, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// 지금 게시해도 되는 때까지 남은 시간 — 주입 뒤 여유가 아직 안 지났으면 그 나머지.
+fn settle_left(done: Option<Instant>, now: Instant) -> Duration {
+    done.map_or(Duration::ZERO, |t| {
+        Duration::from_millis(INJECT_SETTLE_MS).saturating_sub(now.saturating_duration_since(t))
+    })
+}
+
 fn wait_inject() {
     use std::sync::atomic::Ordering;
     let until = Instant::now() + Duration::from_millis(INJECT_WAIT_MS);
@@ -810,6 +831,15 @@ fn wait_inject() {
             break;
         }
         std::thread::sleep(Duration::from_millis(10));
+    }
+    // ★ 키를 보낸 직후에는 올리지 않는다(T-109) — Windows는 `SendInput` 뒤 대기가 없어, 느린 대상(원격 창 등)이
+    //   키를 처리하기 전에 클립보드가 바뀌면 다음 내용이 붙는다.
+    let done = *INJECT_DONE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let left = settle_left(done, Instant::now());
+    if !left.is_zero() {
+        std::thread::sleep(left);
     }
 }
 
@@ -2681,7 +2711,7 @@ impl Shell {
         };
         // 주입이 끝났다(성공이든 실패든) — 기다리던 다음 게시를 풀어 준다([`INJECT_PENDING`] · 12-25).
         let report = move |r| {
-            INJECT_PENDING.store(false, std::sync::atomic::Ordering::SeqCst);
+            note_inject_done();
             report(r);
         };
         // ★ Linux는 워커에서(10-05 · T-41 ④) — 복원 대기(150ms)와 포털 왕복이 UI 스레드를 막지 않게.
@@ -3773,6 +3803,33 @@ pub(crate) fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// ★ T-109: 키 주입 직후에는 다음 게시를 올리지 않는다 — 주입 뒤 `INJECT_SETTLE_MS`가 지나야 풀린다.
+    #[test]
+    fn publish_waits_out_the_settle_after_an_inject() {
+        let t0 = Instant::now();
+        let ms = Duration::from_millis;
+        assert_eq!(
+            settle_left(None, t0),
+            Duration::ZERO,
+            "주입한 적 없으면 바로"
+        );
+        assert_eq!(
+            settle_left(Some(t0), t0),
+            ms(INJECT_SETTLE_MS),
+            "주입 직후 = 전부 기다림"
+        );
+        assert_eq!(
+            settle_left(Some(t0), t0 + ms(100)),
+            ms(INJECT_SETTLE_MS - 100),
+            "나머지만 기다림"
+        );
+        assert_eq!(
+            settle_left(Some(t0), t0 + ms(INJECT_SETTLE_MS + 1)),
+            Duration::ZERO,
+            "여유가 지났으면 바로"
+        );
+    }
 
     /// ★ 로그에는 내용 미리보기를 남기지 않는다(10-05 · T-69) — 진단 모드에서만.
     #[test]
