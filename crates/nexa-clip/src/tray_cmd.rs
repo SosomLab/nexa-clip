@@ -4303,8 +4303,6 @@ mod tests {
         );
     }
 
-    /// ★ 이력에서 빠진 항목은 검색 색인·섬네일 캐시에서도 빠진다(12-11 — 상한 축출 길이 색인을 안 지워
-    ///   장기 실행에서 색인이 캡처 누계만큼 자랐다).
     /// 무압축 그림 둘 — 길이와 앞뒤 4KB가 같고 가운데만 다르다. 지문은 달라야 한다(앞 그림의 섬네일이 붙지 않게).
     #[test]
     fn thumb_source_fp_sees_the_middle_of_same_sized_pictures() {
@@ -4321,6 +4319,8 @@ mod tests {
         assert_eq!(thumb_source_fp(&pic(3)), thumb_source_fp(&pic(3)));
     }
 
+    /// ★ 이력에서 빠진 항목은 검색 색인·섬네일 캐시에서도 빠진다(12-11 — 상한 축출 길이 색인을 안 지워
+    ///   장기 실행에서 색인이 캡처 누계만큼 자랐다).
     #[test]
     fn forget_side_tables_drops_index_and_thumb() {
         let idx = crate::search_index::new_index();

@@ -664,9 +664,9 @@ impl History {
         //   항목의 것이고 바이트까지 같을 때만 — 남의 재게시(다음 장면 판정)는 건드리지 않는다.
         if let Some(front) = self.items.front_mut() {
             if self.pending_echo == Some(front.fingerprint)
-                // 출처 축이 같을 때만 — 같은 내용을 다른 기기가 보낸 것은 그 기기의 항목이다(에코가 아니다).
-                && remote_origin(front.source_app.as_deref())
-                    == remote_origin(snap.source_app.as_deref())
+                // 에코는 우리 게시의 되읽기다 — 로컬 캡처로만 온다. 다른 기기가 보낸 같은 내용은 그 기기의
+                //   항목이다. (받은 항목을 고른 게시의 에코도 로컬로 오므로 "두 출처가 같은가"로 보면 안 된다.)
+                && remote_origin(snap.source_app.as_deref()).is_none()
                 && front.is_loaded()
                 && same_content(&front.reps, &snap.reps)
             {
@@ -706,7 +706,15 @@ impl History {
             }
         }
         // ①b 재적재 에코(부분 게시) — 기대한 원본의 부분집합이면 원본 승격(한 번만).
-        if let Some(src) = self.pending_echo.take() {
+        //   ★ 수신 항목은 에코가 아니다(12-26) — 기대를 꺼내지 않고 넘긴다. 종전에는 에코를 기다리는 사이 다른
+        //   기기가 같은 내용을 보내면 그것이 로컬 항목의 승격으로 끝났고(기기별 항목이 안 생김), 기대도 소비돼
+        //   곧이어 온 진짜 에코가 에코로 판정되지 않았다.
+        let echo = if remote_origin(snap.source_app.as_deref()).is_none() {
+            self.pending_echo.take()
+        } else {
+            None
+        };
+        if let Some(src) = echo {
             if let Some(i) = self
                 .items
                 .iter()
@@ -1450,6 +1458,82 @@ mod residency_tests {
         assert_eq!(h.get_by_id(2).unwrap().reps[0].data.len(), big);
         assert_eq!(h.get_by_id(3).unwrap().reps[0].data.len(), big);
     }
+    /// 에코를 기다리는 사이 다른 기기가 같은 내용을 보냈다 — 그 기기의 항목으로 남고, 기대는 남아
+    /// 곧이어 온 진짜 에코가 승격으로 끝난다(협업 세션 재현 · 12-26).
+    #[test]
+    fn remote_copy_of_same_content_is_not_taken_for_the_echo() {
+        let rep = |f: &str, d: &[u8]| RawRep {
+            format: f.into(),
+            data: d.to_vec(),
+        };
+        let snap = |src: &str, reps: Vec<RawRep>| ClipSnapshot {
+            reps,
+            source_app: Some(src.into()),
+            concealed: false,
+            seq: 0,
+        };
+        for body in [
+            vec![rep("public.utf8-plain-text", b"hello")],
+            vec![
+                rep("public.utf8-plain-text", b"hello"),
+                rep("public.html", b"<b>hello</b>"),
+            ],
+        ] {
+            let mut h = History::new(10);
+            let push = |h: &mut History, src: &str, at: u64| {
+                h.push_owned_at(
+                    snap(src, body.clone()),
+                    ClipKind::Text,
+                    "hello".into(),
+                    None,
+                    at,
+                )
+            };
+            assert_eq!(push(&mut h, "app", 1_000), Pushed::New);
+            h.expect_echo(0);
+            assert_eq!(push(&mut h, "⇄ PC2", 1_100), Pushed::New);
+            assert_eq!(h.len(), 2);
+            assert_eq!(
+                h.get(0).and_then(|it| it.source_app.clone()).as_deref(),
+                Some("⇄ PC2")
+            );
+            assert!(h.echo_pending(), "기대는 남는다");
+            // 진짜 에코(로컬) — 새 항목이 아니다.
+            assert_eq!(push(&mut h, "app", 1_200), Pushed::Promoted);
+            assert_eq!(h.len(), 2);
+            assert!(!h.echo_pending());
+        }
+        // 받은 항목을 고른 게시의 에코는 로컬 이름으로 온다 — 그 항목의 승격이다.
+        let mut h = History::new(10);
+        let body = vec![rep("public.utf8-plain-text", b"from-pc2")];
+        assert_eq!(
+            h.push_owned_at(
+                snap("⇄ PC2", body.clone()),
+                ClipKind::Text,
+                "x".into(),
+                None,
+                1_000
+            ),
+            Pushed::New
+        );
+        h.expect_echo(0);
+        assert_eq!(
+            h.push_owned_at(
+                snap("Finder", body),
+                ClipKind::Text,
+                "x".into(),
+                None,
+                1_100
+            ),
+            Pushed::Promoted
+        );
+        assert_eq!(h.len(), 1);
+        assert_eq!(
+            h.get(0).and_then(|it| it.source_app.clone()).as_deref(),
+            Some("⇄ PC2")
+        );
+    }
+
     /// ★ 맨 앞 항목을 고른 게시의 되읽기는 항목을 갈지 않는다(12-26) — 저장소 재기록이 따라붙지 않게.
     #[test]
     fn echo_of_front_item_promotes_without_replacing() {
