@@ -659,6 +659,10 @@ impl History {
                 self.pending_echo = None;
                 front.copies += 1;
                 front.scene_ms = 0; // 승격 = 확정된 내용(①b와 같다).
+                                    // 섬네일이 없던 항목이면 채운다(있으면 그대로 — 같은 내용의 같은 그림이다).
+                if thumb.is_some() && front.thumb.is_none() && front.thumb_ref.is_none() {
+                    front.thumb = thumb;
+                }
                 return Pushed::Promoted;
             }
         }

@@ -86,16 +86,24 @@ pub(crate) fn pre_thumb(reps: &[RawRep]) -> crate::capq::PreThumb {
         return None;
     }
     let fp = thumb_source_fp(reps);
-    let mut last = PRE_LAST
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some((f, t)) = last.as_ref() {
+    let lock = || {
+        PRE_LAST
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    };
+    // ★ 잠금은 확인과 저장 때만 쥔다 — 디코드(최악 수 초)를 쥔 채 돌리면 화면 스레드의 [`forget_pre_thumb`]가
+    //   그동안 선다(협업 세션 재현: 이력이 상한일 때 그림마다 화면 멈춤 약 1.1초 · 디버그).
+    if let Some((f, t)) = lock().as_ref() {
         if *f == fp {
             return t.clone();
         }
     }
+    let gen = PRE_GEN.load(Relaxed);
     let made = Some(make_thumb(reps));
-    *last = Some((fp, made.clone()));
+    // 만드는 사이에 잊으라는 요청이 왔으면 남기지 않는다(이 한 건에는 그대로 쓴다 — 셸이 받아 판정한다).
+    if PRE_GEN.load(Relaxed) == gen {
+        *lock() = Some((fp, made.clone()));
+    }
     made
 }
 
@@ -103,9 +111,13 @@ pub(crate) fn pre_thumb(reps: &[RawRep]) -> crate::capq::PreThumb {
 static PRE_LAST: std::sync::Mutex<Option<(u64, crate::capq::PreThumb)>> =
     std::sync::Mutex::new(None);
 
+/// [`forget_pre_thumb`]가 불린 횟수 — 디코드 중에 불렸는지 준비 스레드가 안다.
+static PRE_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// 미리 만든 섬네일을 잊는다 — 이력에 들이지 않은 캡처(감시 끔 · 제외 앱 · 민감)나 지운 항목의 그림이
 /// 메모리에 남지 않게.
 fn forget_pre_thumb() {
+    PRE_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     *PRE_LAST
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
@@ -139,7 +151,9 @@ fn start_prep(proxy: winit::event_loop::EventLoopProxy<ShellEvent>) {
             for job in rx {
                 match job {
                     PrepJob::Local => {
-                        while let Some(snap) = crate::capq::inbox_pop() {
+                        // 한 번에 하나 — 넣을 때마다 일이 하나씩 온다(합쳐진 것은 빈 채로 지나간다). 줄을 끝까지 비우면
+                        //   그 사이에 온 수신 항목보다 뒤의 로컬 복사가 먼저 들어가 순서가 바뀐다.
+                        if let Some(snap) = crate::capq::inbox_pop() {
                             // 줄의 맨 뒤와 같은 내용이면 합쳐질 뿐이다 — 만들지 않는다.
                             let pre = if crate::capq::is_back_same(&snap) {
                                 None
@@ -927,7 +941,6 @@ fn forget_side_tables(
     thumbs: &crate::thumbs::Thumbs,
 ) {
     let _ = crate::xfer::with(|x| x.forget_item(id));
-    forget_pre_thumb();
     thumbs.borrow_mut().remove(id);
     search_idx.borrow_mut().remove(&id);
 }
