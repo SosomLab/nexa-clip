@@ -62,3 +62,16 @@ pub(crate) mod win32;
 #[cfg(windows)]
 pub mod wintaskbar;
 pub mod wlactivate;
+
+/// 시험용 파스텔보드 이름(mac `NEXA_CLIP_TEST_PASTEBOARD` · 12-26) — 다른 OS는 늘 `None`.
+#[must_use]
+pub fn watch_test_pasteboard() -> Option<&'static str> {
+    #[cfg(target_os = "macos")]
+    {
+        watch_mac::test_pasteboard()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
+}

@@ -167,30 +167,115 @@ unsafe fn ns_data(data: Id) -> Option<Vec<u8>> {
     }
 }
 
-// ───────────────────────────── 읽기
+// ───────────────────────────── 파스텔보드 선택
 
-/// ★ 평문만 읽는다(입력란 붙여넣기 · 12-25) — 타입 하나만 청하고, 감시가 읽는 중이면 잠금을 짧게만 기다린다.
-/// 전체 읽기([`read_snapshot`])는 타입을 전부 받아 오고 잠금을 무기한 기다린다 — UI 스레드에서 부를 일이 아니다.
+/// ★ 시험용 파스텔보드 이름(12-26) — env `NEXA_CLIP_TEST_PASTEBOARD=<이름>`이면 이 프로세스의 감시 · 읽기 ·
+/// 쓰기가 **시스템 클립보드 대신 그 이름의 파스텔보드**로 간다. 사용자의 클립보드를 건드리지 않고 복사 →
+/// 캡처 → 게시를 끝까지 돌려 보는 용도다(`scripts/mac-clip-e2e.sh`). 이 스위치가 켜지면 붙여넣기 키 주입도
+/// 하지 않는다([`crate::paste`]) — 키는 실제 맨 앞 앱으로 가기 때문이다.
+///
+/// 단위 시험은 env가 없어도 전용 이름을 쓴다 — `cargo test`가 사용자의 클립보드를 읽거나 덮지 않는다.
 #[must_use]
-pub fn read_text() -> Option<String> {
-    let _serial = crate::clipboard::clip_serial_within(crate::clipboard::TEXT_LOCK_MS)?;
-    // SAFETY: nil은 전부 검사한다. 반환 객체는 autorelease — 풀을 짝 맞춰 닫는다.
-    let text = unsafe {
-        let pool = objc_autoreleasePoolPush();
-        let pb = send0(cls(b"NSPasteboard\0"), b"generalPasteboard\0");
-        let ty = send1(
+pub fn test_pasteboard() -> Option<&'static str> {
+    static NAME: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    NAME.get_or_init(|| {
+        let env = std::env::var("NEXA_CLIP_TEST_PASTEBOARD")
+            .ok()
+            .filter(|s| !s.is_empty());
+        if cfg!(test) {
+            env.or_else(|| Some("com.sosomlab.nexa-clip.unit-test".into()))
+        } else {
+            env
+        }
+    })
+    .as_deref()
+}
+
+/// 이 프로세스가 쓰는 파스텔보드 — 보통은 시스템 클립보드([`test_pasteboard`]).
+///
+/// # Safety
+/// autorelease 풀 안에서 부른다.
+unsafe fn pasteboard() -> Id {
+    unsafe {
+        let Some(name) = test_pasteboard() else {
+            return send0(cls(b"NSPasteboard\0"), b"generalPasteboard\0");
+        };
+        let Ok(c) = std::ffi::CString::new(name) else {
+            return core::ptr::null_mut();
+        };
+        let ns = send1(
             cls(b"NSString\0"),
             b"stringWithUTF8String:\0",
-            c"public.utf8-plain-text"
-                .as_ptr()
-                .cast::<core::ffi::c_void>()
-                .cast_mut(),
+            c.as_ptr().cast::<core::ffi::c_void>().cast_mut(),
         );
-        let text = if pb.is_null() || ty.is_null() {
-            None
-        } else {
-            ns_string(send1(pb, b"stringForType:\0", ty))
+        if ns.is_null() {
+            return core::ptr::null_mut();
+        }
+        send1(cls(b"NSPasteboard\0"), b"pasteboardWithName:\0", ns)
+    }
+}
+
+// ───────────────────────────── 읽기
+
+/// ★ 평문만 읽는다(입력란 붙여넣기 · 12-25) — 타입 하나만 청한다.
+/// 전체 읽기([`read_snapshot`])는 타입을 전부 받아 온다 — UI 스레드에서 부를 일이 아니다.
+///
+/// 잠금은 평문 타입을 가진 항목을 찾을 때만 쥔다(12-26) — 글 자체는 잠금 밖에서 청한다. 주인 앱이 글을
+/// 늦게 주는 동안 잠금을 쥐고 있으면 그 사이 고른 항목의 게시가 밀린다.
+#[must_use]
+pub fn read_text() -> Option<String> {
+    // SAFETY: nil은 전부 검사한다. 항목·타입은 retain해 잠금 밖에서 쓰고 짝 맞춰 놓는다.
+    let text = unsafe {
+        let pool = objc_autoreleasePoolPush();
+        let found = {
+            let serial = crate::clipboard::clip_serial_within(crate::clipboard::TEXT_LOCK_MS);
+            let pb = pasteboard();
+            let items = if serial.is_none() || pb.is_null() {
+                core::ptr::null_mut()
+            } else {
+                send0(pb, b"pasteboardItems\0")
+            };
+            let mut found: Option<(Id, Id)> = None;
+            if !items.is_null() {
+                let item_n = send0_int(items, b"count\0") as usize;
+                'items: for i in 0..item_n {
+                    let item = send1_idx(items, b"objectAtIndex:\0", i);
+                    let types = if item.is_null() {
+                        core::ptr::null_mut()
+                    } else {
+                        send0(item, b"types\0")
+                    };
+                    if types.is_null() {
+                        continue;
+                    }
+                    let type_n = send0_int(types, b"count\0") as usize;
+                    for j in 0..type_n {
+                        let ty = send1_idx(types, b"objectAtIndex:\0", j);
+                        if ns_string(ty).as_deref() == Some("public.utf8-plain-text") {
+                            send0(item, b"retain\0");
+                            send0(ty, b"retain\0");
+                            found = Some((item, ty));
+                            break 'items;
+                        }
+                    }
+                }
+            }
+            found
         };
+        let text = found.and_then(|(item, ty)| {
+            let s = send1(item, b"stringForType:\0", ty);
+            let text = if s.is_null() {
+                None
+            } else {
+                send0(s, b"retain\0");
+                let text = ns_string(s);
+                send0(s, b"release\0");
+                text
+            };
+            send0(item, b"release\0");
+            send0(ty, b"release\0");
+            text
+        });
         objc_autoreleasePoolPop(pool);
         text
     };
@@ -207,7 +292,7 @@ pub fn has_text() -> bool {
     // SAFETY: 위와 같다.
     unsafe {
         let pool = objc_autoreleasePoolPush();
-        let pb = send0(cls(b"NSPasteboard\0"), b"generalPasteboard\0");
+        let pb = pasteboard();
         let types = if pb.is_null() {
             core::ptr::null_mut()
         } else {
@@ -237,7 +322,7 @@ fn change_count() -> u64 {
     //   있으면 스레드가 끝날 때(= 앱 종료)까지 남는다. 초당 1~5회 영원히 도는 호출이다.
     unsafe {
         let pool = objc_autoreleasePoolPush();
-        let pb = send0(cls(b"NSPasteboard\0"), b"generalPasteboard\0");
+        let pb = pasteboard();
         let cc = if pb.is_null() {
             0
         } else {
@@ -346,27 +431,48 @@ fn frontmost_app() -> Option<String> {
 ///
 /// 여러 항목(파일 여러 개 복사)은 **표현을 순서대로 평평하게** 담는다 — 같은
 /// `public.file-url`이 항목 수만큼 반복되고, [`ClipSnapshot::file_paths`]가 모아 준다.
+///
+/// 읽는 도중 내용이 바뀌면 처음부터 다시 읽는다(최대 3번) — 섞인 스냅숏은 돌려주지 않는다.
 #[must_use]
 pub fn read_snapshot() -> Option<ClipSnapshot> {
-    let t_lock = std::time::Instant::now();
-    // ★ 쓰기(`clipboard::set_reps`)와 같은 잠금(09-04 — 병렬 set/read SIGSEGV 실측).
-    let _serial = crate::clipboard::clip_serial();
-    let waited_ms = t_lock.elapsed().as_millis();
-    // ★ 읽는 시간을 잰다(12-25) — 지연 제공 타입(원격 데스크톱 앱이 올린 것 등)은 `dataForType:`에서
-    //   주인 앱이 데이터를 만들어 줄 때까지 막히고, 그동안 위 잠금을 쥐고 있다.
-    let t_read = std::time::Instant::now();
-    let mut slowest: Option<(String, u128)> = None;
-    // SAFETY: 반환 객체는 전부 autorelease — 풀을 짝 맞춰 닫는다.
-    let snap = unsafe {
-        let pool = objc_autoreleasePoolPush();
-        let snap = read_snapshot_inner(&mut slowest);
-        objc_autoreleasePoolPop(pool);
-        snap
-    };
-    if let Some(s) = &snap {
-        report_read(waited_ms, t_read.elapsed().as_millis(), s, slowest);
+    for _ in 0..3 {
+        if let (snap, false) = read_tracked()? {
+            return Some(snap);
+        }
     }
-    snap
+    None
+}
+
+/// 한 번 읽는다 — `(스냅숏, 읽는 도중 내용이 바뀌었는가)`. 바뀌었으면 스냅숏은 **쓰지 않는다**
+/// (앞의 표현은 옛 내용이고 나머지는 비어 있다).
+///
+/// ## 잠금은 목록을 뜰 때만 쥔다(12-26 · T-99)
+///
+/// 종전에는 쓰기(`clipboard::set_reps`)와 같은 잠금을 쥔 채 `dataForType:`을 불렀다. 지연 제공 타입
+/// (원격 데스크톱 앱이 올린 것 등)은 주인 앱이 데이터를 만들어 줄 때까지 그 호출이 막히고, 그동안
+/// 사용자가 고른 항목의 게시가 잠금 뒤에 줄을 섰다(붙여넣기가 그만큼 늦는다). 실측(전용 파스텔보드 ·
+/// 2초 늦게 주는 주인): 읽는 동안 다른 프로세스의 쓰기 4ms · 같은 프로세스의 잠금 없는 쓰기 0ms —
+/// 파스텔보드 서버는 막지 않는다. 막던 것은 우리 잠금이었다.
+///
+/// 이제 잠금 안에서는 **번호 · 타입 목록 · 항목 객체**만 뜨고(전부 retain — 09-04 SIGSEGV는 쓰는 쪽이
+/// 치운 객체를 읽는 쪽이 소유 없이 쥐고 있던 것이다), 데이터는 잠금 밖에서 청한다. 타입 하나를 청하기
+/// 전마다 번호를 보아, 바뀌었으면 나머지는 청하지 않는다(버릴 내용을 원격에서 받아 오지 않는다).
+fn read_tracked() -> Option<(ClipSnapshot, bool)> {
+    let t0 = std::time::Instant::now();
+    let mut waited_ms = 0u128;
+    let mut slowest: Option<(String, u128)> = None;
+    // SAFETY: 반환 객체는 전부 autorelease이거나 우리가 retain했다 — 풀과 release를 짝 맞춰 닫는다.
+    let out = unsafe {
+        let pool = objc_autoreleasePoolPush();
+        let out = read_once(&mut waited_ms, &mut slowest);
+        objc_autoreleasePoolPop(pool);
+        out
+    };
+    if let Some((s, moved)) = &out {
+        let read_ms = t0.elapsed().as_millis().saturating_sub(waited_ms);
+        report_read(waited_ms, read_ms, s, slowest, *moved);
+    }
+    out
 }
 
 /// 이만큼(ms) 넘게 걸린 읽기는 진단 스위치와 무관하게 한 줄 남긴다 — 실사용에서 수치를 얻기 위한 것.
@@ -379,6 +485,7 @@ fn report_read(
     read_ms: u128,
     snap: &ClipSnapshot,
     slowest: Option<(String, u128)>,
+    moved: bool,
 ) {
     let slow = waited_ms + read_ms >= SLOW_READ_MS;
     if !slow && std::env::var_os("NEXA_CLIP_DIAG").is_none() {
@@ -387,20 +494,28 @@ fn report_read(
     let bytes: usize = snap.reps.iter().map(|r| r.data.len()).sum();
     let (slow_name, slow_ms) = slowest.unwrap_or_default();
     eprintln!(
-        "[diag] {}클립보드 읽기 {read_ms}ms(잠금 대기 {waited_ms}ms) · seq {} · 표현 {}개 · {} KB · 가장 느린 형식 {slow_name} {slow_ms}ms · 앞 앱 {} · 스레드 {}",
+        "[diag {}] {}클립보드 읽기 {read_ms}ms(잠금 대기 {waited_ms}ms) · seq {} · 표현 {}개 · {} KB · 가장 느린 형식 {slow_name} {slow_ms}ms · 앞 앱 {} · 스레드 {}{}",
+        crate::host::now_hms(),
         if slow { "느린 " } else { "" },
         snap.seq,
         snap.reps.len(),
         bytes >> 10,
         snap.source_app.as_deref().unwrap_or("?"),
         std::thread::current().name().unwrap_or("?"),
+        if moved {
+            " · 읽는 중 내용이 바뀌어 중단(버림)"
+        } else {
+            ""
+        },
     );
 }
 
 /// `dataForType:` 한 번 — 걸린 시간을 재서 가장 느린 타입을 남긴다.
 ///
+/// 돌아온 `NSData`는 복사하는 동안 retain해 둔다 — 잠금 밖이라 그 사이 다른 스레드가 내용을 갈 수 있다.
+///
 /// # Safety
-/// autorelease 풀 안에서, 유효한 수신자·타입으로 불러야 한다.
+/// autorelease 풀 안에서, 살아 있는 수신자·타입으로 불러야 한다.
 unsafe fn timed_data(
     recv: Id,
     t: Id,
@@ -408,7 +523,17 @@ unsafe fn timed_data(
     slowest: &mut Option<(String, u128)>,
 ) -> Option<Vec<u8>> {
     let t0 = std::time::Instant::now();
-    let data = unsafe { ns_data(send1(recv, b"dataForType:\0", t)) };
+    let data = unsafe {
+        let d = send1(recv, b"dataForType:\0", t);
+        if d.is_null() {
+            None
+        } else {
+            send0(d, b"retain\0");
+            let bytes = ns_data(d);
+            send0(d, b"release\0");
+            bytes
+        }
+    };
     let ms = t0.elapsed().as_millis();
     if slowest.as_ref().is_none_or(|(_, top)| ms > *top) {
         *slowest = Some((name.to_string(), ms));
@@ -416,26 +541,50 @@ unsafe fn timed_data(
     data
 }
 
-/// 타입 배열에 `public.png`가 있는가(이름만 본다).
-///
-/// # Safety
-/// `types`는 살아 있는 `NSArray<NSString>`이고 `n`은 그 개수여야 한다. autorelease 풀 안에서 부른다.
-unsafe fn has_png(types: Id, n: usize) -> bool {
-    (0..n).any(|k| {
-        // SAFETY: 호출자가 보장한 범위 안의 색인.
-        unsafe { ns_string(send1_idx(types, b"objectAtIndex:\0", k)) }
-            .is_some_and(|s| s == "public.png")
-    })
+/// 잠금 안에서 뜬 타입 하나 — 항목과 타입 객체는 **우리가 retain했다**([`Listing::release`]).
+struct Entry {
+    item: Id,
+    ty: Id,
+    name: String,
 }
 
-/// # Safety
-/// autorelease 풀 안에서 불러야 한다.
-unsafe fn read_snapshot_inner(slowest: &mut Option<(String, u128)>) -> Option<ClipSnapshot> {
-    unsafe {
-        let pb = send0(cls(b"NSPasteboard\0"), b"generalPasteboard\0");
-        if pb.is_null() {
-            return None;
+/// 잠금 안에서 뜬 파스텔보드 목록.
+struct Listing {
+    seq: u64,
+    concealed: bool,
+    /// 항목별 타입 목록.
+    items: Vec<Vec<Entry>>,
+    /// 항목 API가 비어 파스텔보드 수준으로 읽은 표현(잠금 안에서 읽는다 — 드문 길).
+    fallback: Vec<RawRep>,
+}
+
+impl Listing {
+    /// # Safety
+    /// 목록을 뜬 스레드에서 한 번만 부른다.
+    unsafe fn release(&self) {
+        for e in self.items.iter().flatten() {
+            unsafe {
+                send0(e.item, b"release\0");
+                send0(e.ty, b"release\0");
+            }
         }
+    }
+}
+
+/// 번호 · 민감 표식 · 항목별 타입을 **잠금 안에서** 뜬다. 데이터에는 손대지 않는다(폴백 길 제외).
+///
+/// # Safety
+/// autorelease 풀 안에서 불러야 한다. 돌려준 목록은 [`Listing::release`]로 놓는다.
+unsafe fn list_locked(
+    pb: Id,
+    waited_ms: &mut u128,
+    slowest: &mut Option<(String, u128)>,
+) -> Option<Listing> {
+    let t_lock = std::time::Instant::now();
+    // ★ 쓰기(`clipboard::set_reps`)와 같은 잠금 — 우리 쓰기가 비우고 채우는 중간을 보지 않는다.
+    let _serial = crate::clipboard::clip_serial();
+    *waited_ms = t_lock.elapsed().as_millis();
+    unsafe {
         let seq = send0_int(pb, b"changeCount\0") as u64;
 
         // ★ 표식은 파스텔보드 전체 types에서 먼저 본다 — 표식이 있으면 바이트를 읽지 않는다.
@@ -457,7 +606,7 @@ unsafe fn read_snapshot_inner(slowest: &mut Option<(String, u128)>) -> Option<Cl
             return None;
         }
         let item_n = send0_int(items, b"count\0") as usize;
-        let mut reps = Vec::new();
+        let mut listed: Vec<Vec<Entry>> = Vec::with_capacity(item_n);
         for i in 0..item_n {
             let item = send1_idx(items, b"objectAtIndex:\0", i);
             if item.is_null() {
@@ -468,38 +617,15 @@ unsafe fn read_snapshot_inner(slowest: &mut Option<(String, u128)>) -> Option<Cl
                 continue;
             }
             let type_n = send0_int(types, b"count\0") as usize;
-            // 건너뛴 TIFF(타입 객체)와, 이 항목의 PNG를 실제로 읽었는가.
-            let mut tiff_skipped: Option<Id> = None;
-            let mut png_read = false;
+            let mut entries = Vec::with_capacity(type_n);
             for j in 0..type_n {
-                let t = send1_idx(types, b"objectAtIndex:\0", j);
-                let Some(name) = ns_string(t) else { continue };
-                // ⚠️ 표식이 있으면 **이름만** 담는다(fail-closed — 내용을 읽지 않는다).
-                //   지연 제공(promised) 타입이 nil을 주면 그것도 이름만 남긴다 —
-                //   Windows의 핸들 포맷과 같은 취급이다(분류는 이름만 본다).
-                // ★ 같은 항목에 PNG가 있으면 TIFF는 읽지 않는다(12-26) — 같은 그림의 무압축판이다. 원격
-                //   데스크톱("Windows App")이 올린 것이면 청할 때마다 그림 한 장이 원격 채널을 건너온다.
-                //   PNG가 비었거나 PNG가 아니면(지연 제공 실패 · 이름만 PNG) 아래에서 TIFF를 마저 읽는다.
-                if !concealed && name == "public.tiff" && has_png(types, type_n) {
-                    tiff_skipped = Some(t);
-                    continue;
-                }
-                let mut data = if concealed {
-                    Vec::new()
-                } else {
-                    timed_data(item, t, &name, slowest).unwrap_or_default()
-                };
-                if name == "public.file-url" && !data.is_empty() {
-                    data = resolve_file_url(&data).unwrap_or(data);
-                }
-                png_read |= name == "public.png" && data.starts_with(b"\x89PNG\r\n\x1a\n");
-                reps.push(RawRep { format: name, data });
+                let ty = send1_idx(types, b"objectAtIndex:\0", j);
+                let Some(name) = ns_string(ty) else { continue };
+                send0(item, b"retain\0");
+                send0(ty, b"retain\0");
+                entries.push(Entry { item, ty, name });
             }
-            if let Some(t) = tiff_skipped.filter(|_| !png_read) {
-                let name = String::from("public.tiff");
-                let data = timed_data(item, t, &name, slowest).unwrap_or_default();
-                reps.push(RawRep { format: name, data });
-            }
+            listed.push(entries);
         }
 
         // ★ 항목 API가 비면 **파스텔보드 수준으로 폴백**한다(08-29 실기 — AppleScript의
@@ -507,7 +633,9 @@ unsafe fn read_snapshot_inner(slowest: &mut Option<(String, u128)>) -> Option<Cl
         //   동안 빈 배열로 고정되는 일이 있다. 신선한 프로세스는 같은 내용을 읽는다).
         //   pb-level `types`/`dataForType:`은 첫 항목만 보는 구식 경로지만, 항목이 아예
         //   안 보이는 것보다는 낫다 — 다중 파일은 항목 API가 정상일 때만 전부 온다.
-        if reps.is_empty() && !pb_types.is_null() {
+        //   이 길은 파스텔보드 객체 자체에 묻는다 — 우리 쓰기와 같은 객체라 잠금 안에서 읽는다.
+        let mut fallback = Vec::new();
+        if listed.iter().all(Vec::is_empty) && !pb_types.is_null() {
             let n = send0_int(pb_types, b"count\0") as usize;
             for i in 0..n {
                 let t = send1_idx(pb_types, b"objectAtIndex:\0", i);
@@ -523,23 +651,99 @@ unsafe fn read_snapshot_inner(slowest: &mut Option<(String, u128)>) -> Option<Cl
                 if name == "public.file-url" && !data.is_empty() {
                     data = resolve_file_url(&data).unwrap_or(data);
                 }
-                reps.push(RawRep { format: name, data });
+                fallback.push(RawRep { format: name, data });
             }
         }
+        Some(Listing {
+            seq,
+            concealed,
+            items: listed,
+            fallback,
+        })
+    }
+}
+
+/// # Safety
+/// autorelease 풀 안에서 불러야 한다.
+unsafe fn read_once(
+    waited_ms: &mut u128,
+    slowest: &mut Option<(String, u128)>,
+) -> Option<(ClipSnapshot, bool)> {
+    unsafe {
+        let pb = pasteboard();
+        if pb.is_null() {
+            return None;
+        }
+        let list = list_locked(pb, waited_ms, slowest)?;
+        let (seq, concealed) = (list.seq, list.concealed);
+        let mut reps = Vec::new();
+        let mut moved = false;
+        'items: for entries in &list.items {
+            let has_png = entries.iter().any(|e| e.name == "public.png");
+            // 건너뛴 TIFF와, 이 항목의 PNG를 실제로 읽었는가.
+            let mut tiff_skipped: Option<&Entry> = None;
+            let mut png_read = false;
+            for e in entries {
+                // ⚠️ 표식이 있으면 **이름만** 담는다(fail-closed — 내용을 읽지 않는다).
+                //   지연 제공(promised) 타입이 nil을 주면 그것도 이름만 남긴다 —
+                //   Windows의 핸들 포맷과 같은 취급이다(분류는 이름만 본다).
+                // ★ 같은 항목에 PNG가 있으면 TIFF는 읽지 않는다(12-26) — 같은 그림의 무압축판이다. 원격
+                //   데스크톱("Windows App")이 올린 것이면 청할 때마다 그림 한 장이 원격 채널을 건너온다.
+                //   PNG가 비었거나 PNG가 아니면(지연 제공 실패 · 이름만 PNG) 아래에서 TIFF를 마저 읽는다.
+                if !concealed && e.name == "public.tiff" && has_png {
+                    tiff_skipped = Some(e);
+                    continue;
+                }
+                let mut data = if concealed {
+                    Vec::new()
+                } else {
+                    // ★ 청하기 전에 번호를 본다 — 내용이 바뀌었으면 이 스냅숏은 버릴 것이다.
+                    if send0_int(pb, b"changeCount\0") as u64 != seq {
+                        moved = true;
+                        break 'items;
+                    }
+                    timed_data(e.item, e.ty, &e.name, slowest).unwrap_or_default()
+                };
+                if e.name == "public.file-url" && !data.is_empty() {
+                    data = resolve_file_url(&data).unwrap_or(data);
+                }
+                png_read |= e.name == "public.png" && data.starts_with(b"\x89PNG\r\n\x1a\n");
+                reps.push(RawRep {
+                    format: e.name.clone(),
+                    data,
+                });
+            }
+            if let Some(e) = tiff_skipped.filter(|_| !png_read) {
+                let data = timed_data(e.item, e.ty, &e.name, slowest).unwrap_or_default();
+                reps.push(RawRep {
+                    format: e.name.clone(),
+                    data,
+                });
+            }
+        }
+        list.release();
+        if reps.is_empty() {
+            reps = list.fallback;
+        }
+        // ★ 다 읽은 뒤에도 한 번 — 마지막 타입을 기다리는 동안 바뀌었으면 그 타입은 비어 돌아왔다.
+        moved = moved || send0_int(pb, b"changeCount\0") as u64 != seq;
 
         // ★ 내용이 없으면 출처 앱도 묻지 않는다(12-12) — 빈 스냅숏은 전달되지 않는데(재시도 몫),
         //   창 서버에 창 목록을 통째로 묻는 호출이 재시도마다 따라붙었다.
-        let source_app = if reps.is_empty() {
+        let source_app = if reps.is_empty() || moved {
             None
         } else {
             frontmost_app()
         };
-        Some(ClipSnapshot {
-            reps,
-            source_app,
-            concealed,
-            seq,
-        })
+        Some((
+            ClipSnapshot {
+                reps,
+                source_app,
+                concealed,
+                seq,
+            },
+            moved,
+        ))
     }
 }
 
@@ -558,7 +762,7 @@ fn type_names() -> Vec<String> {
     unsafe {
         let pool = objc_autoreleasePoolPush();
         let mut names: Vec<String> = Vec::new();
-        let pb = send0(cls(b"NSPasteboard\0"), b"generalPasteboard\0");
+        let pb = pasteboard();
         let items = if pb.is_null() {
             core::ptr::null_mut()
         } else {
@@ -687,27 +891,84 @@ fn diag(msg: &str) {
 ///
 /// `settle = false`(우리가 방금 쓴 것)면 한 번 읽고 끝낸다.
 fn read_settled(settle: bool) -> Option<ClipSnapshot> {
-    let mut cur = read_snapshot()?;
-    // ★ 빈 스냅숏은 자리 잡기를 기다리지 않는다(12-12) — 어차피 미처리로 두고 다음 틱에 다시 읽는다.
-    if !settle || cur.reps.is_empty() {
-        return Some(cur);
-    }
-    for _ in 0..4 {
+    // 자리 잡지 못한 채 끝나면 마지막으로 **온전히** 읽은 것을 쓴다(없는 것보다 낫다).
+    let mut cur: Option<ClipSnapshot> = None;
+    for _ in 0..5 {
+        let Some((snap, moved)) = read_tracked() else {
+            return cur;
+        };
+        // ★ 읽는 도중 내용이 바뀌었다(12-26) — 섞인 스냅숏은 버리고 바로 새 내용을 읽는다.
+        if moved {
+            diag(&format!(
+                "읽는 중 내용이 바뀜(seq {}) — 다시 읽음",
+                snap.seq
+            ));
+            continue;
+        }
+        // ★ 빈 스냅숏은 자리 잡기를 기다리지 않는다(12-12) — 어차피 미처리로 두고 다음 틱에 다시 읽는다.
+        if !settle || snap.reps.is_empty() {
+            return Some(snap);
+        }
         std::thread::sleep(std::time::Duration::from_millis(30));
         let now = change_count();
-        if now == cur.seq {
-            return Some(cur);
+        if now == snap.seq {
+            return Some(snap);
         }
         diag(&format!(
             "아직 자리 잡는 중(seq {} → {now}) — 다시 읽음",
-            cur.seq
+            snap.seq
         ));
-        let Some(next) = read_snapshot() else {
-            return Some(cur); // 재읽기 실패 — 지금 것을 쓴다(없는 것보다 낫다).
-        };
-        cur = next;
+        cur = Some(snap);
     }
-    Some(cur)
+    cur
+}
+
+/// ★ 동기화 상대가 있는가(12-26) — 셸이 알려 준다([`crate::watch::set_sync_peers`]).
+static SYNC_PEERS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn set_sync_peers(on: bool) {
+    SYNC_PEERS.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// 원격 데스크톱이 올린 **글**을 읽기 전에 동기화를 기다리는 상한(ms).
+const RDP_WAIT_TEXT_MS: u64 = 1200;
+/// 원격 데스크톱이 올린 **그림**을 읽기 전에 동기화를 기다리는 상한(ms) — 그림은 인코드·전송이 더 걸린다.
+const RDP_WAIT_IMAGE_MS: u64 = 4000;
+
+/// ★ 원격 데스크톱 앱이 올린 내용은 **동기화가 먼저 올 시간을 준다**(12-26 · T-111).
+///
+/// 맥에서 RDP로 붙은 Windows에서 복사하면 같은 내용이 두 길로 온다 — 원격 데스크톱 앱의 클립보드 공유
+/// (지연 제공 · 그림은 무압축)와 그 Windows의 이 프로그램이 보내는 동기화(압축 · 직결). 감시가 앞의 것을
+/// 바로 청하면 그림 한 장이 원격 채널을 건너오고 그동안 그 세션이 멎는다(12-26 신고 — 30초). 잠깐 기다리면
+/// 동기화로 받은 내용이 우리 손으로 게시되고(번호 = 우리가 쓴 것), 원격 채널로는 아무것도 청하지 않는다.
+/// 그 안에 동기화가 오지 않으면 종전처럼 읽는다 — 이력에 늦게 나타날 뿐 잃지 않는다.
+///
+/// 맥은 클립보드 주인을 알 수 없어 **맨 앞 앱**으로 본다 — 원격 데스크톱 창이 앞에 있을 때 맥에서 한
+/// 복사도 그만큼 늦게 읽힌다. 동기화 상대가 없으면 기다리지 않는다.
+fn rdp_wait_ms(peers: bool, front: Option<&str>, names: &[String]) -> u64 {
+    if !peers || !front.is_some_and(nclip_core::capture::is_remote_desktop_app) {
+        0
+    } else if names
+        .iter()
+        .any(|n| n == "public.png" || n == "public.tiff")
+    {
+        RDP_WAIT_IMAGE_MS
+    } else {
+        RDP_WAIT_TEXT_MS
+    }
+}
+
+/// `ms`까지 기다린다 — 그 사이 번호가 **우리가 쓴 것**이 되면 바로 돌아온다(`true`).
+fn wait_for_own_write(ms: u64) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    let until = std::time::Instant::now() + std::time::Duration::from_millis(ms);
+    while std::time::Instant::now() < until {
+        std::thread::sleep(std::time::Duration::from_millis(YIELD_MS));
+        if change_count() == SELF_CC.load(Relaxed) {
+            return true;
+        }
+    }
+    false
 }
 
 /// 남의 복사를 읽기 전에 잠깐 양보한다 — 그 사이 번호가 또 움직이면 조금 더(최대 4번) 기다린다.
@@ -761,7 +1022,21 @@ fn poll_loop(sink: &Sink) {
         diag(&format!("changeCount {last} → {cc}"));
         // ★ 남의 복사는 바로 읽지 않고 잠깐 양보한다(12-25) — 우리가 먼저 전 타입을 청하면 붙여넣으려는
         //   앱이 그 뒤에 줄을 선다. 우리가 쓴 것은 양보·자리 잡기 없이 한 번만 읽는다([`SELF_CC`]).
-        let own = own || yield_before_read(cc) == SELF_CC.load(Relaxed);
+        let mut own = own || yield_before_read(cc) == SELF_CC.load(Relaxed);
+        if !own && SYNC_PEERS.load(Relaxed) {
+            let wait = rdp_wait_ms(true, frontmost_app().as_deref(), &type_names());
+            if wait > 0 {
+                own = wait_for_own_write(wait);
+                diag(&format!(
+                    "원격 데스크톱이 올린 내용 — 동기화를 {wait}ms까지 기다림 → {}",
+                    if own {
+                        "동기화로 받은 것이 게시됨(원격 채널로 청하지 않음)"
+                    } else {
+                        "오지 않아 읽음"
+                    }
+                ));
+            }
+        }
         // 변화 감지 — 내용을 읽는다(★ 자리 잡은 최종본만 — 위 read_settled).
         match read_settled(!own) {
             // ★ 결함 ⑫의 교훈: **내용 없는 스냅숏은 미처리** — 번호를 올리지 않고
@@ -829,9 +1104,19 @@ fn interval_ms(idle_ticks: u32) -> u64 {
     }
 }
 
+/// 파스텔보드를 만지는 시험끼리 직렬화 — 이 크레이트의 시험은 모두 같은 전용 파스텔보드를 쓴다.
+/// (`clip_serial`과는 **별도 잠금** — 같은 것을 잡으면 `set_reps`에서 재진입 교착.)
+#[cfg(test)]
+pub(crate) fn test_serial() -> std::sync::MutexGuard<'static, ()> {
+    static T: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    T.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use super::test_serial;
 
     /// 적응형 주기는 활동 200ms → 유휴 1s 사이만 오간다(DR-9 — 상주 비용 상한).
     #[test]
@@ -903,6 +1188,115 @@ mod tests {
         );
     }
 
+    /// 원격 데스크톱이 올린 내용만, 동기화 상대가 있을 때만 기다린다 — 그림은 더 오래(12-26).
+    #[test]
+    fn rdp_wait_only_for_remote_desktop_with_peers() {
+        let text = vec![String::from("public.utf8-plain-text")];
+        let pic = vec![String::from("public.tiff"), String::from("public.png")];
+        assert_eq!(
+            rdp_wait_ms(true, Some("Windows App"), &text),
+            RDP_WAIT_TEXT_MS
+        );
+        assert_eq!(
+            rdp_wait_ms(true, Some("Windows App"), &pic),
+            RDP_WAIT_IMAGE_MS
+        );
+        assert_eq!(
+            rdp_wait_ms(false, Some("Windows App"), &pic),
+            0,
+            "상대가 없으면 기다릴 것이 없다"
+        );
+        assert_eq!(rdp_wait_ms(true, Some("Finder"), &pic), 0);
+        assert_eq!(rdp_wait_ms(true, None, &pic), 0);
+    }
+
+    /// 표현 묶음을 전용 파스텔보드에 올린다(시험은 [`test_pasteboard`]의 전용 이름을 쓴다 — 시스템 클립보드 아님).
+    fn post(tag: u8, len: usize) -> bool {
+        let reps: Vec<RawRep> = ["public.utf8-plain-text", "public.html", "com.sosomlab.test"]
+            .iter()
+            .map(|f| RawRep {
+                format: (*f).into(),
+                data: vec![tag; len],
+            })
+            .collect();
+        crate::clipboard::set_reps(&reps).is_ok()
+    }
+
+    /// ★ 쓰는 스레드와 읽는 스레드를 동시에 돌린다(12-26) — 읽기가 데이터를 잠금 밖에서 청해도
+    /// ① 죽지 않고(09-04 SIGSEGV) ② 돌려준 스냅숏은 **한 번의 쓰기에서 온 것**이다(섞이지 않는다).
+    fn hammer(secs: u64) {
+        let _t = test_serial();
+        assert!(test_pasteboard().is_some(), "시험은 전용 파스텔보드를 쓴다");
+        if !post(1, 16) || read_snapshot().is_none() {
+            return; // 파스텔보드 서버가 없는 환경 — 여기서 검증할 것이 없다.
+        }
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(secs);
+        let writer = std::thread::spawn(move || {
+            let mut k = 0u8;
+            let mut n = 0u64;
+            while std::time::Instant::now() < until {
+                k = k % 250 + 1;
+                // 가끔 큰 것 — 읽는 데 시간이 걸려야 쓰기와 겹친다.
+                assert!(post(k, if k % 5 == 0 { 2 << 20 } else { 3000 }));
+                n += 1;
+                if k % 3 == 0 {
+                    std::thread::yield_now();
+                }
+            }
+            n
+        });
+        let (mut whole, mut dropped) = (0u64, 0u64);
+        while std::time::Instant::now() < until {
+            let Some((snap, moved)) = read_tracked() else {
+                continue;
+            };
+            if moved {
+                dropped += 1;
+                continue;
+            }
+            whole += 1;
+            let tag = snap.reps.first().and_then(|r| r.data.first().copied());
+            assert_eq!(snap.reps.len(), 3, "온전한 스냅숏은 표현 셋을 다 담는다");
+            for r in &snap.reps {
+                assert!(!r.data.is_empty(), "온전한 스냅숏에 빈 표현({})", r.format);
+                assert!(
+                    r.data.iter().all(|b| Some(*b) == tag),
+                    "한 스냅숏에 두 쓰기의 내용이 섞였다({})",
+                    r.format
+                );
+            }
+        }
+        let writes = writer.join().expect("쓰는 스레드");
+        eprintln!(
+            "hammer {secs}s: 쓰기 {writes} · 온전한 읽기 {whole} · 바뀌어 버린 읽기 {dropped}"
+        );
+        assert!(writes > 0 && whole > 0);
+    }
+
+    #[test]
+    fn concurrent_write_and_read_neither_crash_nor_mix() {
+        hammer(2);
+    }
+
+    /// 오래 돌리는 판 — `cargo test -p nclip-plat -- --ignored long_concurrent`.
+    #[test]
+    #[ignore = "30초 — 잠금 구조를 바꿨을 때 수동으로"]
+    fn long_concurrent_write_and_read() {
+        hammer(30);
+    }
+
+    /// 평문만 읽기 — 올린 글이 그대로 돌아온다(전용 파스텔보드).
+    #[test]
+    fn read_text_returns_posted_text() {
+        let _t = test_serial();
+        let reps = crate::clipboard::plain_text_reps("평문 읽기 ✓");
+        if crate::clipboard::set_reps(&reps).is_err() {
+            return;
+        }
+        assert_eq!(read_text().as_deref(), Some("평문 읽기 ✓"));
+        assert!(has_text());
+    }
+
     /// 민감 표식 셋은 **존재만으로** 금지다(docs/20 §297 · fail-closed).
     #[test]
     fn conceal_markers_are_recognized() {
@@ -917,6 +1311,7 @@ mod tests {
     /// CI(headless)에서도 파스텔보드는 있다 — 없으면 `None`이어도 통과(정직한 실패).
     #[test]
     fn read_now_reports_seq_when_available() {
+        let _t = test_serial();
         let cc = change_count();
         if cc == 0 {
             return; // 파스텔보드 접근 불가 환경 — 여기서 검증할 것이 없다.

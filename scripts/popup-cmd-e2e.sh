@@ -43,7 +43,7 @@ CMDS=(
 JOINED="$(IFS=,; echo "${CMDS[*]}")"
 
 echo "▶ 팝업 기동 명령 시험 — $BIN --profile $PROFILE tray · 덤프 $D"
-NEXA_CLIP_STARTUP_CMD="$JOINED" "$BIN" --profile "$PROFILE" tray >"$D/console.log" 2>&1 &
+NEXA_CLIP_TEST_ISOLATE=1 NEXA_CLIP_STARTUP_CMD="$JOINED" "$BIN" --profile "$PROFILE" tray >"$D/console.log" 2>&1 &
 PID=$!
 for _ in $(seq 60); do kill -0 "$PID" 2>/dev/null || break; sleep 1; done
 if kill -0 "$PID" 2>/dev/null; then kill "$PID"; bad "60초 안에 끝나지 않음(shell.quit 미도달)"; fi

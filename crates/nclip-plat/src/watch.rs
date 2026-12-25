@@ -71,6 +71,17 @@ pub(crate) fn rdp_echo_due(
     nclip_core::capture::image_only(&names)
 }
 
+/// 셸이 **동기화 상대가 있는지** 알려 준다(12-26).
+///
+/// macOS 감시는 상대가 있을 때만, 원격 데스크톱 앱이 올린 내용을 읽기 전에 동기화를 잠깐 기다린다
+/// (같은 내용이 동기화로 먼저 오면 원격 채널로는 청하지 않는다). 다른 OS에서는 아무 일도 하지 않는다.
+pub fn set_sync_peers(on: bool) {
+    #[cfg(target_os = "macos")]
+    crate::watch_mac::set_sync_peers(on);
+    #[cfg(not(target_os = "macos"))]
+    let _ = on;
+}
+
 /// 이 타깃의 감시 어댑터.
 ///
 /// 실물 구현 전이라 `start`는 실패하지만, **어떤 이유로 실패하는지**를 타입으로 말한다.
