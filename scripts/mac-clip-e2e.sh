@@ -9,7 +9,8 @@
 #     ④ 다른 프로세스의 보통 복사는 그대로 잡힌다  ⑤ 방해가 없으면 지연 제공 내용도 온전히 잡힌다
 #     ⑥ 순차 붙여넣기가 화면 스레드를 잡지 않는다  ⑦ 큰 그림(4K)을 복사해도 화면 스레드가 멈추지 않는다
 #     ⑧ 가장 최근 항목을 골라 붙여도 그 항목을 다시 저장하지 않는다
-#     ⑨ 그림을 복사한 직후 이어진 복사 두 건이 하나도 빠지지 않는다  ⑩ 종료
+#     ⑨ 그림을 복사한 직후 이어진 복사 두 건이 하나도 빠지지 않는다
+#     ⑩ 주인 앱이 오래 답하지 않아도 그 뒤의 복사가 제때 잡힌다  ⑪ 종료
 # 쓰는 법: scripts/mac-clip-e2e.sh [실행 파일(기본 target/debug/nexa-clip)] — 먼저 `cargo build -p nexa-clip`. clang 필요.
 # 종료 코드 = 실패 수(0 = 전부 통과).
 
@@ -43,7 +44,8 @@ CMDS=(
   "clip.stack:2" "shell.sleep:1500" "clip.dump:$D/4.txt"
   "shell.sleep:4000" "clip.dump:$D/5.txt"              # 그 사이 스크립트가 4K 그림(PNG+TIFF)을 올린다
   "clip.pick:0" "shell.sleep:1500" "clip.dump:$D/6.txt"   # 방금 그 그림(맨 앞)을 고른다
-  "shell.sleep:7000" "clip.dump:$D/7.txt" "shell.quit"  # 그 사이 스크립트가 다른 그림 → 0.7초 → 글 → 0.7초 → 글
+  "shell.sleep:7000" "clip.dump:$D/7.txt"
+  "shell.sleep:9000" "clip.dump:$D/8.txt" "shell.quit"  # 그 사이: 30초 뒤에야 주는 주인 → 2초 → 글 → 2.5초 → 글  # 그 사이 스크립트가 다른 그림 → 0.7초 → 글 → 0.7초 → 글
 )
 JOINED="$(IFS=,; echo "${CMDS[*]}")"
 
@@ -70,10 +72,15 @@ waitfor test -f "$D/4.txt"
 # 5막 — 맨 앞 고르기가 끝나면 다른 그림 바로 뒤에 글 두 건(감시가 그림에 붙들려 있으면 가운데 글을 놓친다).
 waitfor test -f "$D/6.txt"
 "$TOOL" png "$PB" 3840 2400; sleep 0.7; "$TOOL" write "$PB" "xray"; sleep 0.7; "$TOOL" write "$PB" "yankee"
-for _ in $(seq 55); do kill -0 "$PID" 2>/dev/null || break; sleep 1; done
-if kill -0 "$PID" 2>/dev/null; then kill "$PID"; bad "55초 안에 끝나지 않음(shell.quit 미도달)"; fi
+# 6막 — 답하지 않는 주인(30초 = 시험이 끝난 뒤) 다음에 글 두 건. 감시가 그 주인에 붙들려 있어도 둘 다 잡혀야 한다.
+waitfor test -f "$D/7.txt"
+"$TOOL" owner "$PB" 30 40 "hung" >"$D/owner3.log" &
+HUNG=$!
+sleep 2; "$TOOL" write "$PB" "mike"; sleep 2.5; "$TOOL" write "$PB" "november"
+for _ in $(seq 65); do kill -0 "$PID" 2>/dev/null || break; sleep 1; done
+if kill -0 "$PID" 2>/dev/null; then kill "$PID"; bad "65초 안에 끝나지 않음(shell.quit 미도달)"; fi
 wait "$PID"; RC=$?
-kill "$WATCH" 2>/dev/null; wait 2>/dev/null
+kill "$WATCH" "$HUNG" 2>/dev/null; wait 2>/dev/null
 "$TOOL" release "$PB"
 
 # ① 고른 뒤 게시까지 — 감시가 주인을 기다리는 중이었다(주인이 청을 받은 뒤 · 답하기 전).
@@ -127,10 +134,16 @@ R6=$(val 6.txt rows)
   && [ "$(val 7.txt 2)" = "[이미지] 3840×2400" ] \
   && ok "⑨ 그림 → 0.7초 → 글 → 0.7초 → 글 = 셋 다 순서대로 남음" \
   || bad "⑨ rows ${R6}→$(val 7.txt rows)(기대 +3) · 0=$(val 7.txt 0) 1=$(val 7.txt 1) 2=$(val 7.txt 2)"
-# ⑩ 종료 · 명령 수 · 모르는 명령 0 · 패닉 0
+# ⑩ 답하지 않는 주인 — 그 뒤의 복사 두 건을 따로 읽어 잡는다(주인의 내용은 못 읽었으니 없다 · 주인에게는 청 1개뿐)
+R7=$(val 7.txt rows); NRES=$(grep -c '바뀐 내용(seq [0-9]*)을 따로 읽음' "$D/console.log")
+[ -n "$R7" ] && [ "$(val 8.txt rows)" = "$((R7+2))" ] && [ "$(val 8.txt 0)" = "november" ] && [ "$(val 8.txt 1)" = "mike" ] \
+  && [ "$NRES" -ge 2 ] && [ "$(grep -c '^ask ' "$D/owner3.log")" -eq 1 ] \
+  && ok "⑩ 30초째 답하지 않는 주인 뒤의 복사 두 건이 잡힘(따로 읽음 ${NRES}회 · 주인에게 청 1개)" \
+  || bad "⑩ rows ${R7}→$(val 8.txt rows)(기대 +2) · 0=$(val 8.txt 0) 1=$(val 8.txt 1) · 따로 읽음 ${NRES}회 · 청 $(grep -c '^ask ' "$D/owner3.log")"
+# ⑪ 종료 · 명령 수 · 모르는 명령 0 · 패닉 0
 NCMD=$(grep -c '기동 명령:' "$D/console.log"); NUNK=$(grep -c -E '모름|모르는|무시|panicked' "$D/console.log")
 [ "$RC" -eq 0 ] && [ "$NCMD" -eq "${#CMDS[@]}" ] && [ "$NUNK" -eq 0 ] \
-  && ok "⑩ exit 0 · 기동 명령 ${NCMD}/${#CMDS[@]} · 모르는 명령·패닉 0" || bad "⑩ exit=$RC · 기동 명령 $NCMD/${#CMDS[@]} · 모름·패닉 $NUNK"
+  && ok "⑪ exit 0 · 기동 명령 ${NCMD}/${#CMDS[@]} · 모르는 명령·패닉 0" || bad "⑪ exit=$RC · 기동 명령 $NCMD/${#CMDS[@]} · 모름·패닉 $NUNK"
 
 echo "결과: 통과 $PASS · 실패 $FAIL · 기록 = $D"
 [ "$FAIL" -eq 0 ] || { grep -E "diag|고르기|재적재|이력:|순차" "$D/console.log" | tail -40; cat "$D/owner1.log" "$D/changes.log"; }

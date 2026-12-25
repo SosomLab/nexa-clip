@@ -121,6 +121,12 @@ fn main() {
         Some("settings") => settings_win::run(),
         Some("watch") => watch_cmd::run(),
         Some("peek") => watch_cmd::peek(),
+        // ★ 감시가 답 없는 주인에 붙들린 사이의 새 내용을 대신 읽는 자식(mac · 12-26 · `watch_mac::rescue_loop`) —
+        //   지금 파스텔보드 한 벌을 표준 출력에 쓰고 끝난다. 사람이 부르는 명령이 아니다(도움말에 없다).
+        #[cfg(target_os = "macos")]
+        Some(nclip_plat::watch_mac::PBREAD_CMD) => {
+            std::process::exit(nclip_plat::watch_mac::serve_pbread())
+        }
         Some("tray") => tray_cmd::run(),
         Some("status") => status(),
         // ★ 배포 검증용(brew formula test · 09-04) — 워크스페이스 버전을 그대로 찍는다.

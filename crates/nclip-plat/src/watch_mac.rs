@@ -470,6 +470,7 @@ fn read_tracked() -> Option<(ClipSnapshot, bool)> {
     let out = unsafe {
         let pool = objc_autoreleasePoolPush();
         let out = read_once(&mut waited_ms, &mut slowest);
+        READ_SEQ.store(0, std::sync::atomic::Ordering::Relaxed);
         objc_autoreleasePoolPop(pool);
         out
     };
@@ -687,6 +688,8 @@ unsafe fn read_once(
         }
         let list = list_locked(pb, waited_ms, slowest)?;
         let (seq, concealed) = (list.seq, list.concealed);
+        // 지금 이 번호의 내용을 읽는다 — 구조 스레드가 본다([`rescue_loop`]).
+        READ_SEQ.store(seq, std::sync::atomic::Ordering::Relaxed);
         let mut reps = Vec::new();
         let mut moved = false;
         'items: for entries in &list.items {
@@ -883,11 +886,224 @@ const YIELD_MS: u64 = 100;
 ///
 /// 창이 필요 없으므로(Windows와 달리) 스레드 하나가 전부다.
 pub fn start(sink: Sink) -> Result<(), WatchError> {
+    // 싱크는 감시 스레드와 구조 스레드가 같이 쓴다(한 번에 하나씩).
+    let sink = std::sync::Arc::new(std::sync::Mutex::new(sink));
+    let theirs = std::sync::Arc::clone(&sink);
     std::thread::Builder::new()
         .name("nclip-watch-mac".into())
-        .spawn(move || poll_loop(&sink))
+        .spawn(move || poll_loop(&|snap| deliver(&theirs, snap)))
         .map_err(|e| WatchError::Os(format!("감시 스레드 생성 실패: {e}")))?;
+    // 구조 스레드는 없어도 감시는 돈다(붙들린 동안의 복사가 늦게 잡힐 뿐 — 종전과 같다).
+    if let Err(e) = std::thread::Builder::new()
+        .name("nclip-watch-rescue".into())
+        .spawn(move || rescue_loop(&|snap| deliver(&sink, snap)))
+    {
+        eprintln!("감시 구조 스레드 생성 실패: {e}");
+    }
     Ok(())
+}
+
+fn deliver(sink: &std::sync::Mutex<Sink>, snap: ClipSnapshot) {
+    let sink = sink
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    sink(snap);
+}
+
+// ───────────────────────────── 붙들린 읽기의 구조(12-26 · T-111)
+
+/// 감시 읽기가 지금 읽고 있는 내용의 번호(0 = 읽는 중이 아니다).
+static READ_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// 구조 스레드가 마지막으로 대신 읽어 넘긴 번호(0 = 없음).
+static RESCUED_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// 감시가 낡은 내용을 붙든 채 이만큼(ms) 지나면 대신 읽는다. 멀쩡한 읽기는 타입 하나를 받을 때마다 번호를
+/// 보고 스스로 그만두므로, 이 시간을 넘겼다면 주인이 답하지 않는 것이다.
+const RESCUE_AFTER_MS: u64 = 700;
+/// 대신 읽는 프로세스에 주는 시간(ms) — 넘으면 끊는다(새 내용의 주인도 답하지 않는 경우).
+const RESCUE_READ_MS: u64 = 8000;
+/// 대신 읽는 프로세스의 명령 이름(`nexa-clip pbread`)과 출력 머리말.
+pub const PBREAD_CMD: &str = "pbread";
+const PBREAD_MAGIC: &[u8; 6] = b"NCPB1\n";
+
+/// ★ 구조 스레드 — 감시 읽기가 **답하지 않는 주인에 붙들린 사이** 바뀐 내용을 별도 프로세스로 읽어 넘긴다.
+///
+/// `dataForType:`은 주인 앱이 데이터를 줄 때까지 돌아오지 않는다. 내용이 그 사이 바뀌어도 그렇다 —
+/// 실측(전용 파스텔보드 · 15초 뒤에 주는 주인): 감시 스레드가 15초 내내 붙들려, 그동안의 복사 한 건은
+/// 이력에 아예 안 들어오고 다음 한 건은 10초 늦게 들어왔다. 원격 세션이 굳은 동안 원격 데스크톱 앱이
+/// 올려 둔 내용이 그런 주인이다.
+///
+/// 같은 프로세스의 다른 스레드로는 읽지 못한다 — `NSPasteboard`는 동시에 읽으면 죽는다
+/// ([`crate::clipboard::read_serial`]). 그래서 우리 실행 파일을 `pbread`로 한 번 더 띄워 읽게 한다
+/// (그 프로세스는 자기 `NSPasteboard`를 쓴다 · 답이 없으면 끊을 수 있다). 평소에는 번호만 본다 —
+/// 감시가 붙들리지 않으면 아무 프로세스도 띄우지 않는다.
+fn rescue_loop(sink: &dyn Fn(ClipSnapshot)) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let mut stale_since: Option<std::time::Instant> = None;
+    // 대신 읽기에 실패한 번호 — 같은 내용을 두고 프로세스를 거듭 띄우지 않는다.
+    let mut failed: u64 = 0;
+    loop {
+        std::thread::sleep(std::time::Duration::from_millis(ACTIVE_MS));
+        let reading = READ_SEQ.load(Relaxed);
+        if reading == 0 {
+            stale_since = None;
+            continue;
+        }
+        let cc = change_count();
+        if cc == reading {
+            stale_since = None;
+            continue;
+        }
+        if cc == RESCUED_SEQ.load(Relaxed) || cc == failed {
+            continue;
+        }
+        let since = *stale_since.get_or_insert_with(std::time::Instant::now);
+        if since.elapsed() < std::time::Duration::from_millis(RESCUE_AFTER_MS) {
+            continue;
+        }
+        let t0 = std::time::Instant::now();
+        match pbread_child(RESCUE_READ_MS) {
+            Some(snap)
+                if (snap.concealed || !snap.reps.is_empty())
+                    && READ_SEQ.load(Relaxed) == reading =>
+            {
+                eprintln!(
+                    "[diag {}] 클립보드 감시: 주인 앱이 답하지 않는 읽기(seq {reading})에 붙들린 사이 바뀐 내용(seq {})을 따로 읽음 · {}ms · 표현 {}개",
+                    crate::host::now_hms(),
+                    snap.seq,
+                    t0.elapsed().as_millis(),
+                    snap.reps.len()
+                );
+                RESCUED_SEQ.store(snap.seq, Relaxed);
+                sink(snap);
+            }
+            // 그 사이 감시가 풀려났다 — 감시가 직접 읽는다(넘기면 같은 내용이 두 번 간다).
+            Some(_) => {}
+            None => {
+                eprintln!(
+                    "[diag {}] 클립보드 감시: 붙들린 사이 바뀐 내용(seq {cc})을 따로 읽지 못함({}ms) — 감시가 풀려나면 읽음",
+                    crate::host::now_hms(),
+                    t0.elapsed().as_millis()
+                );
+                failed = cc;
+            }
+        }
+    }
+}
+
+/// 우리 실행 파일을 `pbread`로 띄워 지금 파스텔보드를 읽어 온다. `ms` 안에 못 끝내면 끊고 `None`.
+fn pbread_child(ms: u64) -> Option<ClipSnapshot> {
+    use std::io::Read;
+    let exe = std::env::current_exe().ok()?;
+    let mut child = std::process::Command::new(exe)
+        .arg(PBREAD_CMD)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut out = child.stdout.take()?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    let reader = std::thread::Builder::new()
+        .name("nclip-pbread-pipe".into())
+        .spawn(move || {
+            let mut buf = Vec::new();
+            let _ = out.read_to_end(&mut buf);
+            let _ = tx.send(buf);
+        });
+    let got = match reader {
+        Ok(_) => rx.recv_timeout(std::time::Duration::from_millis(ms)).ok(),
+        Err(_) => None,
+    };
+    if got.is_none() {
+        let _ = child.kill();
+    }
+    let _ = child.wait();
+    decode_pbread(&got?)
+}
+
+/// `nexa-clip pbread`의 본체 — 지금 파스텔보드를 한 벌 읽어 표준 출력에 쓴다. 반환 = 종료 코드.
+#[must_use]
+pub fn serve_pbread() -> i32 {
+    use std::io::Write;
+    let Some(snap) = read_snapshot() else {
+        return 1;
+    };
+    let bytes = encode_pbread(&snap);
+    let mut out = std::io::stdout().lock();
+    if out.write_all(&bytes).and_then(|()| out.flush()).is_err() {
+        return 1;
+    }
+    0
+}
+
+fn encode_pbread(snap: &ClipSnapshot) -> Vec<u8> {
+    let total: usize = snap
+        .reps
+        .iter()
+        .map(|r| r.format.len() + r.data.len() + 12)
+        .sum();
+    let mut b = Vec::with_capacity(total + 64);
+    b.extend_from_slice(PBREAD_MAGIC);
+    b.extend_from_slice(&snap.seq.to_le_bytes());
+    b.push(u8::from(snap.concealed));
+    match &snap.source_app {
+        Some(a) => {
+            b.extend_from_slice(&(a.len() as u32).to_le_bytes());
+            b.extend_from_slice(a.as_bytes());
+        }
+        None => b.extend_from_slice(&u32::MAX.to_le_bytes()),
+    }
+    b.extend_from_slice(&(snap.reps.len() as u32).to_le_bytes());
+    for r in &snap.reps {
+        b.extend_from_slice(&(r.format.len() as u32).to_le_bytes());
+        b.extend_from_slice(r.format.as_bytes());
+        b.extend_from_slice(&(r.data.len() as u64).to_le_bytes());
+        b.extend_from_slice(&r.data);
+    }
+    b
+}
+
+/// 머리말 앞에 다른 출력이 섞여 있어도(기동 안내 등) 머리말부터 읽는다. 잘렸거나 어긋나면 `None`.
+fn decode_pbread(bytes: &[u8]) -> Option<ClipSnapshot> {
+    let at = bytes
+        .windows(PBREAD_MAGIC.len())
+        .position(|w| w == PBREAD_MAGIC)?;
+    let mut b = &bytes[at + PBREAD_MAGIC.len()..];
+    fn take<'a>(b: &mut &'a [u8], n: usize) -> Option<&'a [u8]> {
+        if b.len() < n {
+            return None;
+        }
+        let (head, rest) = b.split_at(n);
+        *b = rest;
+        Some(head)
+    }
+    fn u32_of(b: &mut &[u8]) -> Option<u32> {
+        Some(u32::from_le_bytes(take(b, 4)?.try_into().ok()?))
+    }
+    fn u64_of(b: &mut &[u8]) -> Option<u64> {
+        Some(u64::from_le_bytes(take(b, 8)?.try_into().ok()?))
+    }
+    let seq = u64_of(&mut b)?;
+    let concealed = take(&mut b, 1)?[0] != 0;
+    let source_app = match u32_of(&mut b)? {
+        u32::MAX => None,
+        n => Some(String::from_utf8(take(&mut b, n as usize)?.to_vec()).ok()?),
+    };
+    let n = u32_of(&mut b)?;
+    let mut reps = Vec::new();
+    for _ in 0..n {
+        let name_n = u32_of(&mut b)? as usize;
+        let format = String::from_utf8(take(&mut b, name_n)?.to_vec()).ok()?;
+        let data_n = usize::try_from(u64_of(&mut b)?).ok()?;
+        let data = take(&mut b, data_n)?.to_vec();
+        reps.push(RawRep { format, data });
+    }
+    b.is_empty().then_some(ClipSnapshot {
+        reps,
+        source_app,
+        concealed,
+        seq,
+    })
 }
 
 /// `NEXA_CLIP_DIAG=1`일 때만 stderr로 진단을 찍는다(watch_win의 diag와 동일 규약).
@@ -916,6 +1132,10 @@ fn read_settled(settle: bool) -> Option<ClipSnapshot> {
         };
         // ★ 읽는 도중 내용이 바뀌었다(12-26) — 섞인 스냅숏은 버리고 바로 새 내용을 읽는다.
         if moved {
+            // 붙들려 있던 사이의 새 내용은 구조 스레드가 이미 읽어 넘겼다 — 또 읽지 않는다.
+            if RESCUED_SEQ.load(std::sync::atomic::Ordering::Relaxed) == change_count() {
+                return None;
+            }
             diag(&format!(
                 "읽는 중 내용이 바뀜(seq {}) — 다시 읽음",
                 snap.seq
@@ -1008,7 +1228,7 @@ fn yield_before_read(mut cc: u64) -> u64 {
     cc
 }
 
-fn poll_loop(sink: &Sink) {
+fn poll_loop(sink: &dyn Fn(ClipSnapshot)) {
     use std::sync::atomic::Ordering::Relaxed;
     // 시작 시점의 내용은 "새 복사"가 아니다 — 지금 번호를 기준선으로 삼는다.
     let mut last = change_count();
@@ -1026,6 +1246,15 @@ fn poll_loop(sink: &Sink) {
         let cc = change_count();
         if cc == last {
             idle_ticks = idle_ticks.saturating_add(1);
+            continue;
+        }
+        // 구조 스레드가 이미 읽어 넘긴 내용이다 — 다시 읽지 않는다.
+        if cc == RESCUED_SEQ.load(Relaxed) {
+            diag(&format!(
+                "changeCount {last} → {cc} — 붙들린 사이 따로 읽어 넘긴 내용"
+            ));
+            last = cc;
+            idle_ticks = 0;
             continue;
         }
         let own = cc == SELF_CC.load(Relaxed);
@@ -1321,15 +1550,80 @@ mod tests {
             }
             n
         });
+        // 구조 스레드처럼 — 잠금 없이 번호만 계속 본다(읽기·쓰기와 겹친다).
+        let counts = std::thread::spawn(move || {
+            let mut n = 0u64;
+            while std::time::Instant::now() < until {
+                let _ = change_count();
+                n += 1;
+                if n % 64 == 0 {
+                    std::thread::yield_now();
+                }
+            }
+            n
+        });
         let (w1, d1) = reader();
         let (w2, d2) = second.join().expect("읽는 스레드");
         let (whole, dropped) = (w1 + w2, d1 + d2);
         assert!(texts.join().expect("평문 읽는 스레드") > 0);
+        assert!(counts.join().expect("번호 보는 스레드") > 0);
         let writes = writer.join().expect("쓰는 스레드");
         eprintln!(
             "hammer {secs}s: 쓰기 {writes} · 온전한 읽기 {whole} · 바뀌어 버린 읽기 {dropped}"
         );
         assert!(writes > 0 && whole > 0);
+    }
+
+    /// 대신 읽는 프로세스의 출력 — 왕복 · 앞에 섞인 출력 · 잘린 출력.
+    #[test]
+    fn pbread_wire_round_trips_and_rejects_truncation() {
+        let snap = ClipSnapshot {
+            reps: vec![
+                RawRep {
+                    format: "public.utf8-plain-text".into(),
+                    data: "가나다".as_bytes().to_vec(),
+                },
+                RawRep {
+                    format: "public.png".into(),
+                    data: vec![7; 70_000],
+                },
+                RawRep {
+                    format: "empty".into(),
+                    data: Vec::new(),
+                },
+            ],
+            source_app: Some("메모".into()),
+            concealed: true,
+            seq: 42,
+        };
+        let wire = encode_pbread(&snap);
+        let back = decode_pbread(&wire).expect("왕복");
+        assert_eq!(back.seq, 42);
+        assert!(back.concealed);
+        assert_eq!(back.source_app.as_deref(), Some("메모"));
+        assert_eq!(back.reps.len(), 3);
+        for (a, b) in snap.reps.iter().zip(&back.reps) {
+            assert_eq!((a.format.as_str(), &a.data), (b.format.as_str(), &b.data));
+        }
+        // 앞에 다른 출력이 섞여도 읽는다.
+        let mut noisy = b"profile: x - data /tmp\n".to_vec();
+        noisy.extend_from_slice(&wire);
+        assert_eq!(decode_pbread(&noisy).map(|s| s.reps.len()), Some(3));
+        // 잘렸거나 꼬리가 남으면 버린다.
+        assert!(decode_pbread(&wire[..wire.len() - 1]).is_none());
+        let mut long = wire.clone();
+        long.push(0);
+        assert!(decode_pbread(&long).is_none());
+        assert!(decode_pbread(b"").is_none());
+        // 출처 없음.
+        let none = ClipSnapshot {
+            source_app: None,
+            ..snap
+        };
+        assert_eq!(
+            decode_pbread(&encode_pbread(&none)).and_then(|s| s.source_app),
+            None
+        );
     }
 
     #[test]
