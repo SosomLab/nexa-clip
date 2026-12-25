@@ -588,7 +588,8 @@ unsafe fn list_locked(
     let t_lock = std::time::Instant::now();
     // ★ 쓰기(`clipboard::set_reps`)와 같은 잠금 — 우리 쓰기가 비우고 채우는 중간을 보지 않는다.
     let _serial = crate::clipboard::clip_serial();
-    *waited_ms = t_lock.elapsed().as_millis();
+    // 더한다 — 읽기 잠금을 기다린 시간([`read_once`])이 이미 들어 있다.
+    *waited_ms += t_lock.elapsed().as_millis();
     unsafe {
         let seq = send0_int(pb, b"changeCount\0") as u64;
 
