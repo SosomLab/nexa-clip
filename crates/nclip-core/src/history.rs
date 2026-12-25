@@ -729,10 +729,11 @@ impl History {
             let mut it = self.items.remove(i).unwrap_or_else(|| unreachable!());
             it.copies += 1;
             it.scene_ms = 0; // 승격 = 확정된 내용(다음 장면 창을 닫는다).
-                             // 승격은 기존 썸네일 유지 — 새로 왔으면(설정을 켠 뒤 재복사 등) 채운다.
-            if thumb.is_some() {
+                             // 승격은 기존 섬네일 유지 — 없던 항목만 채운다(설정을 켠 뒤 재복사 등). ★ 12-26: 종전에는 섬네일이
+                             //   오면 늘 갈아 끼웠다 — 같은 내용이면 같은 그림인데, 셸이 그때마다 PNG로 다시 인코드하고 본문을
+                             //   다시 해시해 저장했다(같은 그림을 다시 복사할 때마다 화면 스레드에서).
+            if thumb.is_some() && it.thumb.is_none() && it.thumb_ref.is_none() {
                 it.thumb = thumb;
-                it.thumb_ref = None; // 새 화소 — PNG는 셸이 다시 만든다.
             }
             self.items.push_front(it);
             return Pushed::Promoted;
