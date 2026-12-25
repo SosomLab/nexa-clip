@@ -169,6 +169,67 @@ unsafe fn ns_data(data: Id) -> Option<Vec<u8>> {
 
 // ───────────────────────────── 읽기
 
+/// ★ 평문만 읽는다(입력란 붙여넣기 · 12-25) — 타입 하나만 청하고, 감시가 읽는 중이면 잠금을 짧게만 기다린다.
+/// 전체 읽기([`read_snapshot`])는 타입을 전부 받아 오고 잠금을 무기한 기다린다 — UI 스레드에서 부를 일이 아니다.
+#[must_use]
+pub fn read_text() -> Option<String> {
+    let _serial = crate::clipboard::clip_serial_within(crate::clipboard::TEXT_LOCK_MS)?;
+    // SAFETY: nil은 전부 검사한다. 반환 객체는 autorelease — 풀을 짝 맞춰 닫는다.
+    let text = unsafe {
+        let pool = objc_autoreleasePoolPush();
+        let pb = send0(cls(b"NSPasteboard\0"), b"generalPasteboard\0");
+        let ty = send1(
+            cls(b"NSString\0"),
+            b"stringWithUTF8String:\0",
+            b"public.utf8-plain-text\0"
+                .as_ptr()
+                .cast::<core::ffi::c_void>()
+                .cast_mut(),
+        );
+        let text = if pb.is_null() || ty.is_null() {
+            None
+        } else {
+            ns_string(send1(pb, b"stringForType:\0", ty))
+        };
+        objc_autoreleasePoolPop(pool);
+        text
+    };
+    text.filter(|s| !s.is_empty())
+}
+
+/// ★ 평문이 있는가 — 타입 이름만 본다(데이터를 청하지 않는다 · 12-25). 감시가 잠금을 쥐고 있어 못 보면
+/// `true`(메뉴를 살려 두고, 붙여넣기 때 다시 판정한다 — 없는 것으로 단정하지 않는다).
+#[must_use]
+pub fn has_text() -> bool {
+    let Some(_serial) = crate::clipboard::clip_serial_within(crate::clipboard::TEXT_LOCK_MS) else {
+        return true;
+    };
+    // SAFETY: 위와 같다.
+    unsafe {
+        let pool = objc_autoreleasePoolPush();
+        let pb = send0(cls(b"NSPasteboard\0"), b"generalPasteboard\0");
+        let types = if pb.is_null() {
+            core::ptr::null_mut()
+        } else {
+            send0(pb, b"types\0")
+        };
+        let mut found = false;
+        if !types.is_null() {
+            let n = send0_int(types, b"count\0") as usize;
+            for i in 0..n {
+                if ns_string(send1_idx(types, b"objectAtIndex:\0", i))
+                    .is_some_and(|name| nclip_core::capture::plain_rank(&name).is_some())
+                {
+                    found = true;
+                    break;
+                }
+            }
+        }
+        objc_autoreleasePoolPop(pool);
+        found
+    }
+}
+
 /// 지금 `changeCount`만 본다 — 클립보드 데이터에는 손대지 않는 가장 싼 호출.
 fn change_count() -> u64 {
     // SAFETY: nil 수신은 objc에서 0으로 돌아온다 — 그대로 0.
