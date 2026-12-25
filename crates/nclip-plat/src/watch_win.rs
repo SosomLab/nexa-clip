@@ -409,6 +409,8 @@ pub fn read_snapshot() -> Option<ClipSnapshot> {
         //   `GetClipboardData`는 지연 렌더링을 일으키지만 복사는 아니다(렌더 비용은 종전과 같다).
         //   ★ 포맷마다 **한 번만** 청한다(12-25) — 받은 핸들을 2단에서 그대로 읽는다([`probe_format`]).
         let mut plan: Vec<(u32, HANDLE, SizeOnly)> = Vec::new();
+        // 건너뛴 `CF_DIBV5` — `CF_DIB`가 빈 것으로 오면 마저 청한다(아래).
+        let mut v5_skipped: Option<(u32, String)> = None;
         for (i, (fmt, name)) in formats.iter().enumerate() {
             let fmt = *fmt;
             // ★ 같은 그림의 다른 포장은 청하지 않는다(12-26) — `CF_DIB`·`CF_DIBV5`는 둘 다 무압축이고 하나만
@@ -416,6 +418,7 @@ pub fn read_snapshot() -> Option<ClipSnapshot> {
             //   무압축으로 건너온다(화면 캡처 한 번에 10~33MB씩 두 번 → 그동안 그 세션이 멎는다).
             if nclip_core::capture::redundant_image(&names, i) {
                 diag(&format!("같은 그림의 다른 형식 — 건너뜀({name})"));
+                v5_skipped = Some((fmt, name.clone()));
                 continue;
             }
             // ★ Excel 행·열 전체 복사 — 그림 표현을 청하면 Excel이 "그림이 너무 커서
@@ -442,6 +445,16 @@ pub fn read_snapshot() -> Option<ClipSnapshot> {
                     bytes,
                 },
             ));
+        }
+        // ★ `CF_DIB`가 빈 것으로 왔으면 건너뛴 `CF_DIBV5`를 마저 청한다(12-26 실측 — 색 공간 칸이 0인 V5만
+        //   올린 주인은 목록에 `CF_DIB`가 있어도 OS가 지어내지 못해 0바이트다. 그대로 두면 그림이 통째로 빠진다).
+        if let Some((fmt, name)) = v5_skipped {
+            let dib_ok = plan.iter().any(|(f, _, i)| *f == 8 && i.bytes > 0);
+            if !dib_ok {
+                diag("CF_DIB가 비어 있음 — CF_DIBV5를 마저 읽음");
+                let (handle, bytes) = probe_format(fmt);
+                plan.push((fmt, handle, SizeOnly { name, bytes }));
+            }
         }
         // ★ 항목 용량 상한(docs/27 §7 C-1·C-2 · `cap.max_item_mb`) — 필수(대표·HTML·RTF·평문·파일·썸네일 원천)는
         //   남기고 **큰 것부터** 버린다 · 버린 것은 **읽지도 않는다**. 셸도 같은 규칙을 한 번 더 적용한다(mac·Linux 공통).

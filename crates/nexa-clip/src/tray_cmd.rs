@@ -1864,16 +1864,12 @@ impl Shell {
         }
         if matches!(kind, K::Image | K::Object) && front.kind == K::Image {
             let dims = crate::main_win::parse_dims(label)?;
-            // mac은 같은 항목의 TIFF를 읽지 않게 됐다(12-26) — 다리가 PNG+TIFF로 다시 올려도 읽은 것은 PNG 하나라
-            // 표현 수가 같게 온다(바이트까지 같은 에코는 앞의 "맨 앞과 같은 내용"에서 이미 걸러졌다).
-            let more = if cfg!(target_os = "macos") {
-                front.reps.len() <= reps.len()
-            } else {
-                front.reps.len() < reps.len()
-            };
+            // ⚠️ mac은 같은 항목의 TIFF를 읽지 않게 돼(12-26) 다리가 PNG+TIFF로 다시 올려도 표현 수가 같게 온다 —
+            //   그 경우는 흡수하지 못한다(같은 그림이 한 번 더 생긴다). 조건을 `<=`로 풀면 같은 크기의 다른 그림
+            //   (연달아 찍은 전체 화면 캡처)을 고르거나 새로 찍을 때 그것이 버려지므로 풀지 않는다.
             if self.own_image.is_some_and(|(d, t)| d == dims && fresh(t))
                 && crate::main_win::parse_dims(&front.label) == Some(dims)
-                && more
+                && front.reps.len() < reps.len()
             {
                 return Some("그림");
             }
