@@ -1864,9 +1864,16 @@ impl Shell {
         }
         if matches!(kind, K::Image | K::Object) && front.kind == K::Image {
             let dims = crate::main_win::parse_dims(label)?;
+            // mac은 같은 항목의 TIFF를 읽지 않게 됐다(12-26) — 다리가 PNG+TIFF로 다시 올려도 읽은 것은 PNG 하나라
+            // 표현 수가 같게 온다(바이트까지 같은 에코는 앞의 "맨 앞과 같은 내용"에서 이미 걸러졌다).
+            let more = if cfg!(target_os = "macos") {
+                front.reps.len() <= reps.len()
+            } else {
+                front.reps.len() < reps.len()
+            };
             if self.own_image.is_some_and(|(d, t)| d == dims && fresh(t))
                 && crate::main_win::parse_dims(&front.label) == Some(dims)
-                && front.reps.len() < reps.len()
+                && more
             {
                 return Some("그림");
             }
@@ -2100,6 +2107,9 @@ impl Shell {
                 }
             }
         } else if pic
+            // 우리 게시의 에코를 기다리는 중이면 건너뛰지 않는다 — mac은 출처가 맨 앞 창이라, 원격 데스크톱
+            // 창이 앞에 있으면 우리가 올린 그림도 출처가 그 이름으로 온다(승격이 일어나야 한다).
+            && !self.history.echo_pending()
             && snap
                 .source_app
                 .as_deref()

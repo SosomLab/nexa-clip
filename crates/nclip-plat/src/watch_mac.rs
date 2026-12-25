@@ -479,7 +479,7 @@ unsafe fn read_snapshot_inner(slowest: &mut Option<(String, u128)>) -> Option<Cl
                 //   Windows의 핸들 포맷과 같은 취급이다(분류는 이름만 본다).
                 // ★ 같은 항목에 PNG가 있으면 TIFF는 읽지 않는다(12-26) — 같은 그림의 무압축판이다. 원격
                 //   데스크톱("Windows App")이 올린 것이면 청할 때마다 그림 한 장이 원격 채널을 건너온다.
-                //   PNG가 비어서 오면(지연 제공 실패) 아래에서 TIFF를 마저 읽는다.
+                //   PNG가 비었거나 PNG가 아니면(지연 제공 실패 · 이름만 PNG) 아래에서 TIFF를 마저 읽는다.
                 if !concealed && name == "public.tiff" && has_png(types, type_n) {
                     tiff_skipped = Some(t);
                     continue;
@@ -492,7 +492,7 @@ unsafe fn read_snapshot_inner(slowest: &mut Option<(String, u128)>) -> Option<Cl
                 if name == "public.file-url" && !data.is_empty() {
                     data = resolve_file_url(&data).unwrap_or(data);
                 }
-                png_read |= name == "public.png" && !data.is_empty();
+                png_read |= name == "public.png" && data.starts_with(b"\x89PNG\r\n\x1a\n");
                 reps.push(RawRep { format: name, data });
             }
             if let Some(t) = tiff_skipped.filter(|_| !png_read) {
@@ -757,16 +757,6 @@ fn poll_loop(sink: &Sink) {
                 idle_ticks = 0;
                 continue;
             }
-        }
-        // ★ 방금 동기화로 받은 그림이 원격 데스크톱 클립보드로 돌아온 것은 읽지 않는다(12-26 ·
-        //   [`crate::watch::rdp_echo_due`]) — 읽으면 그림이 무압축으로 원격 채널을 건너오고 그동안 세션이 멎는다.
-        if !own && crate::watch::rdp_echo_due(frontmost_app, type_names) {
-            eprintln!(
-                "[diag] 원격 데스크톱 클립보드의 그림 — 방금 동기화로 받은 그림이라 읽지 않음(changeCount {cc})"
-            );
-            last = cc;
-            idle_ticks = 0;
-            continue;
         }
         diag(&format!("changeCount {last} → {cc}"));
         // ★ 남의 복사는 바로 읽지 않고 잠깐 양보한다(12-25) — 우리가 먼저 전 타입을 청하면 붙여넣으려는

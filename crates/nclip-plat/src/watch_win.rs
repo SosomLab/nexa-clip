@@ -775,8 +775,9 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
             let own = is_self_write();
             // ★ 방금 받은 그림이 원격 데스크톱 클립보드로 돌아온 것은 **읽지 않는다**(12-26) — 읽으면 그림이
             //   무압축으로 원격 채널을 건너오고 그동안 세션이 멎는다. 번호만 "처리함"으로 올린다.
+            //   번호는 판정 **전에** 읽는다 — 판정 뒤에 읽으면 그 사이의 새 복사까지 "처리함"이 된다.
+            let seq = u64::from(GetClipboardSequenceNumber());
             if !own && rdp_echo() {
-                let seq = u64::from(GetClipboardSequenceNumber());
                 LAST_SEQ.with(|c| c.set(seq));
                 KillTimer(hwnd, RETRY_TIMER_ID);
                 RETRIES_LEFT.with(|c| c.set(0));

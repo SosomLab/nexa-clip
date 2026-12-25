@@ -48,7 +48,10 @@ pub fn note_remote_image() {
 /// 감시는 이번 변화를 읽지 않고 넘긴다. 이름만 본다(내용에는 손대지 않는다).
 ///
 /// `owner`·`names`는 **방금 그림을 받았을 때만** 불린다 — 평소의 복사에는 조회 비용이 붙지 않는다.
-#[cfg(any(windows, target_os = "macos"))]
+///
+/// ⚠️ Windows 전용이다 — macOS는 클립보드 **주인**을 알 길이 없고(맨 앞 창만 안다), 원격 데스크톱 창이
+/// 앞에 있는 동안 맥에서 직접 한 복사까지 건너뛰게 된다. mac은 읽는 양만 줄인다(PNG가 있으면 TIFF 생략).
+#[cfg(windows)]
 pub(crate) fn rdp_echo_due(
     owner: impl FnOnce() -> Option<String>,
     names: impl FnOnce() -> Vec<String>,

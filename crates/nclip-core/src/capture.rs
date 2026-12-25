@@ -1460,8 +1460,10 @@ pub fn is_remote_desktop_app(name: &str) -> bool {
 
 /// `names[idx]`가 **앞에 이미 있는 그림과 같은 그림의 다른 포장**인가(12-26) — 그렇다면 읽지 않는다.
 ///
-/// - `CF_DIB` ⇄ `CF_DIBV5`: 둘 다 무압축 비트맵이고 앱이 하나만 올려도 OS가 나머지를 지어낸다. 열거 순서상
-///   **뒤에 나온 쪽**을 건너뛴다(앱이 올린 것이 먼저 · OS가 지어낸 것이 뒤).
+/// - `CF_DIBV5`: `CF_DIB`가 있으면 건너뛴다 — 둘 다 무압축 비트맵이고 앱이 하나만 올려도 OS가 나머지를
+///   지어낸다. **순서와 무관하게 `CF_DIB`를 남긴다**: 이력의 동일성 판정이 `CF_DIBV5`를 OS 합성으로 보고
+///   비교에서 빼므로([`crate::history`]), V5만 남기면 서로 다른 그림이 같은 내용으로 판정된다(12-26 재현).
+///   V5에만 있는 알파는 잃는다(알파를 쓰는 앱은 대개 PNG도 올린다).
 /// - `public.tiff`: 같은 항목에 `public.png`가 있으면 건너뛴다(mac 화면 캡처·원격 데스크톱은 둘 다 올린다).
 ///
 /// 종전에는 전부 읽었다 — 원격 데스크톱 클립보드에서는 형식 하나가 곧 그림 한 장의 무압축 전송이라
@@ -1472,8 +1474,7 @@ pub fn redundant_image(names: &[&str], idx: usize) -> bool {
         return false;
     };
     match name {
-        "CF_DIB" => names[..idx].contains(&"CF_DIBV5"),
-        "CF_DIBV5" => names[..idx].contains(&"CF_DIB"),
+        "CF_DIBV5" => names.contains(&"CF_DIB"),
         "public.tiff" => names.contains(&"public.png"),
         _ => false,
     }
@@ -1520,21 +1521,19 @@ mod rdp_tests {
         }
     }
 
-    /// 무압축 두 종류는 **먼저 나온 것만** 읽는다 — 어느 쪽이 먼저든.
+    /// 무압축 두 종류는 **`CF_DIB`만** 읽는다 — 어느 쪽이 먼저든(이력 동일성 판정의 재료가 DIB다).
     #[test]
-    fn later_of_two_bitmaps_is_redundant() {
+    fn dibv5_is_redundant_beside_dib_in_any_order() {
         let a = ["PNG", "CF_DIB", "CF_BITMAP", "CF_DIBV5"];
         assert!(!redundant_image(&a, 0));
         assert!(!redundant_image(&a, 1));
         assert!(!redundant_image(&a, 2));
         assert!(redundant_image(&a, 3));
         let b = ["CF_DIBV5", "CF_DIB"];
-        assert!(
-            !redundant_image(&b, 0),
-            "알파가 있는 쪽이 먼저면 그것을 읽는다"
-        );
-        assert!(redundant_image(&b, 1));
-        assert!(!redundant_image(&["CF_DIB"], 0), "하나뿐이면 읽는다");
+        assert!(redundant_image(&b, 0));
+        assert!(!redundant_image(&b, 1), "DIB는 언제나 읽는다");
+        assert!(!redundant_image(&["CF_DIBV5"], 0), "하나뿐이면 읽는다");
+        assert!(!redundant_image(&["CF_DIB"], 0));
     }
 
     #[test]
