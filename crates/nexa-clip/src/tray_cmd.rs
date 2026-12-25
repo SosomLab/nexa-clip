@@ -737,17 +737,37 @@ fn log_evictions(c: nclip_core::history::EvictCounts, left: usize) {
 /// 새 내용을 덮어쓰지 못하게 한다. `done`은 **게시를 실제로 시도한 경우에만** 워커 스레드에서 불린다
 /// (더 새 게시에 밀려 버려지면 불리지 않는다).
 ///
-/// ★ 12-25: 받은 항목(동기화)뿐 아니라 **사용자가 고른 항목**도 이 길로 간다 — 세대를 함께 써야
-/// 재시도 중이던 수신 게시가 사용자가 방금 고른 내용을 덮지 않는다.
-fn publish_async(reps: Vec<RawRep>, done: impl FnOnce(Result<usize, String>) + Send + 'static) {
+/// ★ 12-25: 받은 항목(동기화)뿐 아니라 **사용자가 고른 항목**(`user`)도 이 길로 간다 — 세대를 함께 써야
+/// 재시도 중이던 수신 게시가 사용자가 방금 고른 내용을 덮지 않는다. 둘의 규칙은 다르다:
+///
+/// | | 더 새 게시가 오면 | 순서 |
+/// |---|---|---|
+/// | 수신(`user = false`) | **버린다**(마지막 것만) | — |
+/// | 사용자(`user = true`) | **버리지 않는다** — 고른 것은 반드시 올리고 `done`을 부른다(안 그러면 붙여넣기가 조용히 사라진다) | 고른 순서대로 하나씩(`USER_TURN`) |
+///
+/// 둘 다, 앞선 사용자 게시의 **붙여넣기 주입이 끝날 때까지** 기다렸다가 올린다([`INJECT_PENDING`] ·
+/// 상한 [`INJECT_WAIT_MS`]) — 게시와 주입 사이에 다른 내용이 올라가면 엉뚱한 것이 붙는다.
+fn publish_async(
+    reps: Vec<RawRep>,
+    user: bool,
+    done: impl FnOnce(Result<usize, String>) + Send + 'static,
+) {
     use std::sync::atomic::{AtomicU64, Ordering};
     static GEN: AtomicU64 = AtomicU64::new(0);
     static ORDER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    static USER_TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     let mine = GEN.fetch_add(1, Ordering::SeqCst) + 1;
     let spawned = std::thread::Builder::new()
         .name("nclip-publish".into())
         .spawn(move || {
+            // 사용자 게시는 `done`(주입 표지를 세우는 곳)까지 차례를 쥔다 — 다음 사용자 게시가 그 표지를 보게.
+            let _turn = user.then(|| {
+                USER_TURN
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+            });
+            wait_inject();
             // ★ 클립보드 열기 경합(09-04 실기 — 다른 앱/인스턴스가 쥔 순간) — 짧게 몇 번 다시 시도.
             let mut last = Err(String::new());
             for attempt in 0..5 {
@@ -755,8 +775,8 @@ fn publish_async(reps: Vec<RawRep>, done: impl FnOnce(Result<usize, String>) + S
                     let _order = ORDER
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    if GEN.load(Ordering::SeqCst) != mine {
-                        println!("클립보드 게시 생략 — 더 새 게시가 왔습니다");
+                    if !user && GEN.load(Ordering::SeqCst) != mine {
+                        println!("동기화: 클립보드 게시 생략 — 더 새 게시가 왔습니다");
                         return;
                     }
                     last = nclip_plat::clipboard::set_reps(&reps);
@@ -775,9 +795,27 @@ fn publish_async(reps: Vec<RawRep>, done: impl FnOnce(Result<usize, String>) + S
     }
 }
 
+/// 사용자 게시가 끝나 붙여넣기 주입을 루프에 청했고, 그 주입이 아직 안 끝났다(12-25).
+/// 세우는 곳 = [`publish_picked`]의 완료 · 내리는 곳 = `Shell::paste_now`의 결과 보고.
+static INJECT_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// 주입을 기다리는 상한(ms) — 주입은 보통 0.3초 안에 끝난다. 넘으면 표지를 내리고 진행한다(영영 서지 않게).
+const INJECT_WAIT_MS: u64 = 1000;
+
+fn wait_inject() {
+    use std::sync::atomic::Ordering;
+    let until = Instant::now() + Duration::from_millis(INJECT_WAIT_MS);
+    while INJECT_PENDING.load(Ordering::SeqCst) {
+        if Instant::now() >= until {
+            INJECT_PENDING.store(false, Ordering::SeqCst);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 /// 원격(동기화)으로 받은 항목의 게시.
 fn publish_remote(reps: Vec<RawRep>) {
-    publish_async(reps, |r| match r {
+    publish_async(reps, false, |r| match r {
         Ok(n) => {
             println!("동기화: 클립보드 게시 — 표현 {n}개(이 PC에서 바로 붙여넣기 가능)");
         }
@@ -806,11 +844,16 @@ fn publish_picked(
     ok_log: String,
     then: Option<(winit::event_loop::EventLoopProxy<ShellEvent>, ShellEvent)>,
 ) {
-    publish_async(reps, move |r| match r {
+    publish_async(reps, true, move |r| match r {
         Ok(n) => {
             println!("{ok_log} — 표현 {n}개 게시");
             if let Some((proxy, ev)) = then {
-                let _ = proxy.send_event(ev);
+                use std::sync::atomic::Ordering;
+                // 표지를 먼저 세운다 — 다음 게시가 이 주입보다 앞서 클립보드를 바꾸지 않게.
+                INJECT_PENDING.store(true, Ordering::SeqCst);
+                if proxy.send_event(ev).is_err() {
+                    INJECT_PENDING.store(false, Ordering::SeqCst);
+                }
             }
         }
         Err(e) => {
@@ -2635,6 +2678,11 @@ impl Shell {
                     nclip_core::Msg::DiagActInject,
                 );
             }
+        };
+        // 주입이 끝났다(성공이든 실패든) — 기다리던 다음 게시를 풀어 준다([`INJECT_PENDING`] · 12-25).
+        let report = move |r| {
+            INJECT_PENDING.store(false, std::sync::atomic::Ordering::SeqCst);
+            report(r);
         };
         // ★ Linux는 워커에서(10-05 · T-41 ④) — 복원 대기(150ms)와 포털 왕복이 UI 스레드를 막지 않게.
         #[cfg(target_os = "linux")]
