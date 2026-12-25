@@ -782,6 +782,7 @@ pub enum Msg {
     DiagActAutostart,
     DiagWhatPublish,
     DiagActPublish,
+    DiagWhatReload,
     DiagWhatStore,
     DiagActStore,
     DiagWhatInject,
@@ -2764,6 +2765,7 @@ impl Msg {
                 "该项已在历史记录中 — 请从历史记录重新复制",
                 "項目は履歴にあります — 履歴からコピーしてください",
             ],
+            Msg::DiagWhatReload => ["Could not place the chosen item on the clipboard", "고른 항목을 클립보드에 올리지 못함", "无法将所选项放入剪贴板", "選んだ項目をクリップボードに置けません"],
             Msg::DiagWhatStore => ["Could not open the history store", "이력 저장소를 열지 못함", "无法打开历史存储", "履歴ストアを開けません"],
             Msg::DiagActStore => [
                 "This session keeps items in memory only — check the data folder permissions and restart",
@@ -3058,7 +3060,7 @@ mod tests {
     use super::*;
 
     /// 카탈로그 전수 — 새 `Msg`를 더하면 여기도 더한다(빈칸 검사가 그걸 강제한다).
-    const ALL_MSG: [Msg; 562] = [
+    const ALL_MSG: [Msg; 563] = [
         Msg::AppName,
         Msg::SearchPlaceholder,
         Msg::EmptyHistory,
@@ -3477,6 +3479,7 @@ mod tests {
         Msg::DiagActAutostart,
         Msg::DiagWhatPublish,
         Msg::DiagActPublish,
+        Msg::DiagWhatReload,
         Msg::DiagWhatStore,
         Msg::DiagActStore,
         Msg::DiagWhatInject,

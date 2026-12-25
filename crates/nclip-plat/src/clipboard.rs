@@ -26,6 +26,51 @@ pub fn set_reps(reps: &[RawRep]) -> Result<usize, String> {
     imp::set_reps(reps)
 }
 
+/// 지금 클립보드의 **평문만** 읽는다(입력란 붙여넣기 · 12-25).
+///
+/// 종전에는 평문 한 줄을 얻으려고 감시의 전체 읽기([`crate::watch::PlatformWatch::read_now`])를 불러
+/// **표현 전부**를 받아 왔다 — 원격 데스크톱처럼 표현마다 원격 왕복이 드는 자리에서 UI 스레드가 그만큼 서 있었다.
+/// Windows는 `CF_UNICODETEXT` 하나만 청하고 열기는 짧게만 재시도한다 · mac은 평문 타입 하나만 청하고
+/// 감시가 읽는 중이면 잠금을 [`TEXT_LOCK_MS`]까지만 기다린다. 그 안에 못 읽으면 `None`(붙여넣기가 안 될 뿐 멈추지 않는다).
+#[must_use]
+pub fn get_text() -> Option<String> {
+    #[cfg(windows)]
+    {
+        imp::get_text()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        crate::watch_mac::read_text()
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        crate::watch::PlatformWatch::new()
+            .read_now()
+            .and_then(|s| s.plain_text())
+    }
+}
+
+/// 지금 클립보드에 평문이 있는가 — **내용을 읽지 않고** 표현 목록만 본다(우클릭 메뉴의 "붙여넣기" 활성 근거 · 12-25).
+#[must_use]
+pub fn has_text() -> bool {
+    #[cfg(windows)]
+    {
+        imp::has_text()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        crate::watch_mac::has_text()
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        crate::watch::PlatformWatch::new().has_text_now()
+    }
+}
+
+/// mac: UI 스레드의 평문 읽기가 파스텔보드 잠금을 기다리는 상한(ms).
+#[cfg(target_os = "macos")]
+pub(crate) const TEXT_LOCK_MS: u64 = 300;
+
 /// ★ 평문 항목의 표준 표현(S4 편집 저장 · 09-01) — OS가 재게시·붙여넣기에 쓰는 모양 그대로.
 /// Windows는 CF_UNICODETEXT(UTF-16LE + NUL — 나머지는 OS가 합성) · 그 외는 UTF-8 text/plain.
 #[must_use]
@@ -155,10 +200,30 @@ pub fn file_reps(paths: &[String]) -> Vec<RawRep> {
 /// 동시성은 파스텔보드 서버가 중재하므로 프로세스 안만 직렬화하면 된다.
 #[cfg(target_os = "macos")]
 pub(crate) fn clip_serial() -> std::sync::MutexGuard<'static, ()> {
-    static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    SERIAL
+    MAC_SERIAL
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+#[cfg(target_os = "macos")]
+static MAC_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// ★ 같은 잠금을 **시한을 두고** 기다린다(12-25) — 감시 읽기는 지연 제공 타입에서 주인 앱이 답할 때까지
+/// 잠금을 쥐고 있을 수 있다. UI 스레드가 그 끝을 무기한 기다리지 않게, `ms` 안에 못 잡으면 `None`.
+#[cfg(target_os = "macos")]
+pub(crate) fn clip_serial_within(ms: u64) -> Option<std::sync::MutexGuard<'static, ()>> {
+    let until = std::time::Instant::now() + std::time::Duration::from_millis(ms);
+    loop {
+        match MAC_SERIAL.try_lock() {
+            Ok(g) => return Some(g),
+            Err(std::sync::TryLockError::Poisoned(p)) => return Some(p.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => {}
+        }
+        if std::time::Instant::now() >= until {
+            return None;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
 }
 
 #[cfg(windows)]
@@ -177,6 +242,8 @@ mod imp {
         fn CloseClipboard() -> i32;
         fn EmptyClipboard() -> i32;
         fn SetClipboardData(format: u32, mem: HANDLE) -> HANDLE;
+        fn GetClipboardData(format: u32) -> HANDLE;
+        fn IsClipboardFormatAvailable(format: u32) -> i32;
         fn RegisterClipboardFormatW(name: *const u16) -> u32;
         fn DestroyWindow(hwnd: isize) -> i32;
     }
@@ -187,6 +254,51 @@ mod imp {
         fn GlobalLock(h: HANDLE) -> *mut core::ffi::c_void;
         fn GlobalUnlock(h: HANDLE) -> i32;
         fn GlobalFree(h: HANDLE) -> HANDLE;
+        fn GlobalSize(h: HANDLE) -> usize;
+    }
+
+    const CF_TEXT: u32 = 1;
+    const CF_UNICODETEXT: u32 = 13;
+    /// 열기 시도 횟수 — 사이에 5·10·…·35ms를 쉰다(합 140ms). 감시가 방금 통지를 받고 읽는 중이거나
+    /// 원격 데스크톱 클립보드 프로세스가 쥐고 있는 짧은 구간을 넘기기 위한 것(12-25). 종전 = 1회 → 그 순간에
+    /// 걸린 재적재·붙여넣기가 조용히 사라졌다.
+    const OPEN_TRIES: u32 = 8;
+
+    /// 평문이 있는가 — 클립보드를 열지 않는다(표현 목록 조회뿐).
+    pub(super) fn has_text() -> bool {
+        // SAFETY: 인자 없는 조회 — 열려 있지 않아도 된다.
+        unsafe {
+            IsClipboardFormatAvailable(CF_UNICODETEXT) != 0
+                || IsClipboardFormatAvailable(CF_TEXT) != 0
+        }
+    }
+
+    /// `CF_UNICODETEXT` 하나만 읽는다(CF_TEXT뿐이어도 OS가 합성해 준다).
+    pub(super) fn get_text() -> Option<String> {
+        if !has_text() {
+            return None;
+        }
+        let _guard = open_clipboard()?;
+        // SAFETY: guard가 배타로 열었다. 핸들은 시스템 소유 — 잠가서 복사만 하고 해제하지 않는다.
+        let bytes = unsafe {
+            let h = GetClipboardData(CF_UNICODETEXT);
+            if h == 0 {
+                return None;
+            }
+            let p = GlobalLock(h);
+            if p.is_null() {
+                return None;
+            }
+            let bytes = std::slice::from_raw_parts(p.cast::<u8>(), GlobalSize(h)).to_vec();
+            GlobalUnlock(h);
+            bytes
+        };
+        // 할당이 글보다 클 수 있다 — 첫 NUL에서 끊는다.
+        let end = bytes
+            .chunks_exact(2)
+            .position(|c| c == [0, 0])
+            .map_or(bytes.len(), |i| i * 2);
+        nclip_core::capture::decode_plain("CF_UNICODETEXT", &bytes[..end])
     }
 
     /// 표준 포맷 **이름 → 번호**([`crate::watch_win`] 이름표의 역방향 — 같은 17개).
@@ -250,7 +362,15 @@ mod imp {
             if hwnd == 0 {
                 return None;
             }
-            if OpenClipboard(hwnd) == 0 {
+            let mut opened = OpenClipboard(hwnd) != 0;
+            for attempt in 1..OPEN_TRIES {
+                if opened {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(u64::from(5 * attempt)));
+                opened = OpenClipboard(hwnd) != 0;
+            }
+            if !opened {
                 DestroyWindow(hwnd);
                 return None;
             }
