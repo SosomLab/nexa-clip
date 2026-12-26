@@ -67,6 +67,20 @@ pub fn has_text() -> bool {
     }
 }
 
+/// 이 프로세스가 **시험용 파스텔보드**를 쓰는 중인가(mac `NEXA_CLIP_TEST_PASTEBOARD` · 12-26).
+/// 켜져 있으면 시스템 클립보드를 읽지도 쓰지도 않고, 붙여넣기 키도 보내지 않는다. 다른 OS는 늘 `false`.
+#[must_use]
+pub fn test_sandboxed() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        crate::watch_mac::test_pasteboard().is_some()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
+    }
+}
+
 /// mac: UI 스레드의 평문 읽기가 파스텔보드 잠금을 기다리는 상한(ms).
 #[cfg(target_os = "macos")]
 pub(crate) const TEXT_LOCK_MS: u64 = 300;
@@ -215,6 +229,44 @@ pub(crate) fn clip_serial_within(ms: u64) -> Option<std::sync::MutexGuard<'stati
     let until = std::time::Instant::now() + std::time::Duration::from_millis(ms);
     loop {
         match MAC_SERIAL.try_lock() {
+            Ok(g) => return Some(g),
+            Err(std::sync::TryLockError::Poisoned(p)) => return Some(p.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => {}
+        }
+        if std::time::Instant::now() >= until {
+            return None;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+/// ★ 파스텔보드 **읽기끼리**의 직렬화(12-26 · T-111) — [`clip_serial`]과 별개의 잠금이다.
+///
+/// `NSPasteboard`는 두 스레드가 동시에 읽으면 죽는다: 타입 목록·데이터를 청할 때마다 객체 안의 타입
+/// 캐시를 고치는데(`-[NSPasteboard _updateTypeCacheIfNeeded]`) 그 캐시에 잠금이 없다. 실측(전용 파스텔보드 ·
+/// 읽는 스레드 둘 + 쓰는 스레드 하나 · 30초 × 4벌): 4벌 모두 SIGABRT/SIGILL.
+///
+/// 감시 읽기가 데이터를 [`clip_serial`] 밖에서 청하게 된 뒤로(79df2d8 — 쓰기가 읽기 뒤에 줄 서지 않게),
+/// 입력란의 평문 읽기와 감시 읽기가 겹칠 틈이 있었다. 읽는 쪽은 전부 이 잠금을 먼저 쥔다(순서: 이 잠금 →
+/// `clip_serial`). **쓰는 쪽은 쥐지 않는다** — 주인을 기다리는 읽기 뒤에 게시가 줄 서지 않게 하려는 것이고,
+/// 쓰기 하나 + 읽기 하나의 겹침은 같은 시험에서 죽지 않았다(30초 × 6벌).
+#[cfg(target_os = "macos")]
+static MAC_READ: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// 읽기 잠금 — 끝까지 기다린다(감시 스레드용).
+#[cfg(target_os = "macos")]
+pub(crate) fn read_serial() -> std::sync::MutexGuard<'static, ()> {
+    MAC_READ
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// 읽기 잠금 — `ms`까지만 기다린다(화면 쪽 읽기용 · 감시가 주인을 기다리는 중이면 `None`).
+#[cfg(target_os = "macos")]
+pub(crate) fn read_serial_within(ms: u64) -> Option<std::sync::MutexGuard<'static, ()>> {
+    let until = std::time::Instant::now() + std::time::Duration::from_millis(ms);
+    loop {
+        match MAC_READ.try_lock() {
             Ok(g) => return Some(g),
             Err(std::sync::TryLockError::Poisoned(p)) => return Some(p.into_inner()),
             Err(std::sync::TryLockError::WouldBlock) => {}
@@ -670,7 +722,11 @@ mod imp {
         // SAFETY: generalPasteboard는 프로세스 전역 싱글턴 — 접근은 위 뮤텍스로 직렬화.
         // clear 없이 set하면 소유권 미확보로 실패한다(짝 필수 · beep 실측).
         let posted = autoreleasepool(|_| unsafe {
-            let pb = NSPasteboard::generalPasteboard();
+            // 시험 스위치가 켜져 있으면 전용 파스텔보드로([`crate::watch_mac::test_pasteboard`]).
+            let pb = match crate::watch_mac::test_pasteboard() {
+                Some(name) => NSPasteboard::pasteboardWithName(&NSString::from_str(name)),
+                None => NSPasteboard::generalPasteboard(),
+            };
             pb.clearContents();
             let mut n = 0usize;
             for r in postable {
@@ -739,8 +795,8 @@ mod tests {
 
 /// ★ mac 실 파스텔보드 왕복(09-04 — "Windows 기준 동작이 mac에서도 도는지 자동 검사").
 ///
-/// beep `macclip` 테스트 선례를 따라 **실제 클립보드**를 만진다(헤드리스 세션에서도
-/// generalPasteboard는 동작). `cargo test`가 클립보드를 덮으므로 실행 후 내용이 바뀐다.
+/// ★ 12-26: **전용 파스텔보드**에서 돈다([`crate::watch_mac::test_pasteboard`] — 시험 빌드는 늘 전용 이름) —
+/// 사용자의 클립보드를 읽지도 덮지도 않으므로 기본 실행에 다시 넣었다(T-101).
 /// 핵심 단언 = **에코 부분집합 성질**: `set_reps`로 게시한 표현 전부가 감시(`watch_mac`)
 /// 읽기에서 **같은 이름·같은 바이트**로 돌아온다 — 이력의 에코 승격(`is_subset`)과
 /// 재적재 붙여넣기(P-2)가 서는 토대다.
@@ -757,16 +813,10 @@ mod mac_tests {
         })
     }
 
-    /// 테스트끼리 직렬화 — set/read 짝이 섞이면 내용 단언이 흔들린다.
-    /// (`clip_serial`과는 **별도 잠금** — 같은 것을 잡으면 set_reps에서 재진입 교착.)
-    fn test_serial() -> std::sync::MutexGuard<'static, ()> {
-        static T: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        T.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
+    use crate::watch_mac::test_serial;
 
     /// 텍스트(한글·이모지) — `plain_text_reps` 이름 그대로 왕복.
     #[test]
-    #[ignore = "실제 클립보드를 덮어씀 — 수동 실행: cargo test -p nclip-plat -- --ignored mac_tests (T-101)"]
     fn text_roundtrip_echoes_identically() {
         let _t = test_serial();
         let reps = plain_text_reps("nexa-clip mac 왕복 ✓ 한글·이모지 📋");
@@ -781,7 +831,6 @@ mod mac_tests {
 
     /// ★ 다중 표현(표준 UTI + 앱 사설 타입) — Windows 등록 포맷과 같은 계약.
     #[test]
-    #[ignore = "실제 클립보드를 덮어씀 — 수동 실행: cargo test -p nclip-plat -- --ignored mac_tests (T-101)"]
     fn multi_rep_roundtrip_keeps_both() {
         let _t = test_serial();
         let reps = vec![
@@ -805,7 +854,6 @@ mod mac_tests {
 
     /// 이미지(public.png) — 동기화 수신 게시(T-27)와 같은 표현.
     #[test]
-    #[ignore = "실제 클립보드를 덮어씀 — 수동 실행: cargo test -p nclip-plat -- --ignored mac_tests (T-101)"]
     fn png_roundtrip_echoes_identically() {
         let _t = test_serial();
         // 1×1 투명 PNG(최소 유효 서명 + IHDR/IDAT/IEND).

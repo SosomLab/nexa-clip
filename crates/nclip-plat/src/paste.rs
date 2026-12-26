@@ -36,7 +36,9 @@ impl PlatformPaste {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+// 대상 타입이 OS마다 다르다(Linux는 `Clone`만 · mac은 `Copy`) — 한 벌의 코드로 둔다.
+#[allow(clippy::clone_on_copy)]
 impl PlatformPaste {
     /// 같은 대상을 가리키는 사본 — 워커 스레드가 순차 붙여넣기를 돌릴 때 쓴다(10-05 · T-41 ④).
     #[must_use]
@@ -61,6 +63,7 @@ impl PlatformPaste {
             .spawn(move || {
                 let r = match target {
                     None => Err(PasteError::TargetGone),
+                    Some(_) if sandboxed("붙여넣기 키") => Ok(()),
                     Some(t) => imp::restore(&t).and_then(|()| imp::send_paste(as_)),
                 };
                 done(r);
@@ -69,6 +72,15 @@ impl PlatformPaste {
             eprintln!("붙여넣기: 워커 생성 실패({e})");
         }
     }
+}
+
+/// 시험용 파스텔보드를 쓰는 중이면 키를 보내지 않는다(12-26) — 키는 실제 맨 앞 앱으로 간다.
+fn sandboxed(what: &str) -> bool {
+    let on = crate::clipboard::test_sandboxed();
+    if on {
+        println!("{what}: 보내지 않음 — 시험용 파스텔보드(NEXA_CLIP_TEST_PASTEBOARD)");
+    }
+    on
 }
 
 impl PasteInjector for PlatformPaste {
@@ -85,6 +97,9 @@ impl PasteInjector for PlatformPaste {
         let Some(target) = self.target.as_ref() else {
             return Err(PasteError::TargetGone);
         };
+        if sandboxed("붙여넣기 키") {
+            return Ok(());
+        }
         imp::restore(target)?;
         imp::send_paste(as_)
     }
@@ -92,6 +107,9 @@ impl PasteInjector for PlatformPaste {
     fn send_newline(&mut self) -> Result<(), PasteError> {
         if self.target.is_none() {
             return Err(PasteError::TargetGone);
+        }
+        if sandboxed("줄바꿈 키") {
+            return Ok(());
         }
         imp::send_newline()
     }

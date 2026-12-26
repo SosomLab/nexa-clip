@@ -45,7 +45,7 @@ sum_re(){ grep -o -- "$2" "$D/$1" 2>/dev/null | grep -o '[0-9]\+' | awk '{s+=$1}
 
 # 인스턴스 하나를 띄우고 끝날 때까지 기다린다 — run <프로필> <로그> <상한 초> <명령…> · 배경 PID는 RUN_PID.
 launch(){ # launch <프로필> <로그> <명령 쉼표 묶음>
-  NEXA_CLIP_TEST_ISOLATE=1 NEXA_CLIP_TEST_NO_LAN="$NO_LAN" NEXA_CLIP_DIAG=1 NEXA_CLIP_STARTUP_CMD="$3" \
+  NEXA_CLIP_TEST_ISOLATE=1 NEXA_CLIP_TEST_NO_LAN="$NO_LAN" NEXA_CLIP_TEST_BEACON_PORT="${SYNC_E2E_BEACON_PORT:-47391}" NEXA_CLIP_DIAG=1 NEXA_CLIP_STARTUP_CMD="$3" \
     "$BIN" --profile "$1" tray >"$D/$2" 2>&1 &
   RUN_PID=$!
 }

@@ -26,6 +26,10 @@ pub fn udp_beacon_socket(port: u16) -> std::io::Result<std::net::UdpSocket> {
     use socket2::{Domain, Protocol, Socket, Type};
     let s = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
     s.set_reuse_address(true)?;
+    // ★ macOS는 같은 UDP 포트를 여는 소켓이 **모두** SO_REUSEPORT를 켜야 한다(12-26 실측 — 주소 재사용만으로는
+    //   둘째 인스턴스가 EADDRINUSE). 이 옵션 없이 먼저 연 옛 판이 떠 있으면 새 판도 그 포트는 못 연다.
+    #[cfg(target_os = "macos")]
+    s.set_reuse_port(true)?;
     s.set_broadcast(true)?;
     s.bind(&std::net::SocketAddr::from(([0, 0, 0, 0], port)).into())?;
     let u: std::net::UdpSocket = s.into();

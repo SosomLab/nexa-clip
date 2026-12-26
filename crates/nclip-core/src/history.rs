@@ -287,13 +287,24 @@ fn fingerprint(reps: &[RawRep]) -> u64 {
         .collect();
     sorted.sort();
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    // ★ 8바이트씩 먹는다(12-26) — 종전에는 바이트마다 곱셈 한 번이라 24MB 그림 한 장에 약 90ms였고
+    //   (mac 실측 · 릴리스 · 약 265MB/초), 캡처 한 건에 두 번(맨 앞 반복 판정 · 이력 넣기) 화면 스레드에서 돌았다.
+    //   이 값은 메모리 안에서만 쓴다(저장·전송하지 않는다 · 같은 내용 판정은 바이트 비교로 확정한다).
+    const M: u64 = 0x9e37_79b9_7f4a_7c15;
     let mut eat = |b: &[u8]| {
-        for &x in b {
-            h ^= u64::from(x);
-            h = h.wrapping_mul(0x1_0000_01b3);
+        let mut words = b.chunks_exact(8);
+        for w in &mut words {
+            let v = u64::from_le_bytes([w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]]);
+            h = (h ^ v).wrapping_mul(M);
+            h ^= h >> 32;
         }
-        h ^= 0xff; // 필드 경계 — "ab"+"c"와 "a"+"bc"를 구분한다.
-        h = h.wrapping_mul(0x1_0000_01b3);
+        for &x in words.remainder() {
+            h = (h ^ u64::from(x)).wrapping_mul(M);
+            h ^= h >> 32;
+        }
+        // 필드 경계와 길이 — "ab"+"c"와 "a"+"bc"를 구분한다.
+        h = (h ^ (b.len() as u64) ^ 0xff00_0000_0000_0000).wrapping_mul(M);
+        h ^= h >> 32;
     };
     for (f, d) in sorted {
         eat(f.as_bytes());
@@ -646,6 +657,29 @@ impl History {
         thumb: Option<(u32, u32, Vec<u8>)>,
         now_ms: u64,
     ) -> Pushed {
+        // ⓪ 맨 앞 항목을 고른 게시의 되읽기(12-26) — 내용이 그대로면 **아무것도 갈지 않는다**.
+        //   종전에는 아래 ①이 "같은 바이트의 다음 장면"으로 보고 항목을 통째로 갈았다(Replaced) — 셸이 그때마다
+        //   본문을 다시 해시·봉인해 저장했다. 가장 최근 항목을 골라 붙여넣는 것이 가장 흔한 붙여넣기인데,
+        //   큰 항목이면 그 저장이 화면 스레드를 멈췄다(mac 실측 · 24MB 한 건 275ms). 기대한 에코가 맨 앞
+        //   항목의 것이고 바이트까지 같을 때만 — 남의 재게시(다음 장면 판정)는 건드리지 않는다.
+        if let Some(front) = self.items.front_mut() {
+            if self.pending_echo == Some(front.fingerprint)
+                // 에코는 우리 게시의 되읽기다 — 로컬 캡처로만 온다. 다른 기기가 보낸 같은 내용은 그 기기의
+                //   항목이다. (받은 항목을 고른 게시의 에코도 로컬로 오므로 "두 출처가 같은가"로 보면 안 된다.)
+                && remote_origin(snap.source_app.as_deref()).is_none()
+                && front.is_loaded()
+                && same_content(&front.reps, &snap.reps)
+            {
+                self.pending_echo = None;
+                front.copies += 1;
+                front.scene_ms = 0; // 승격 = 확정된 내용(①b와 같다).
+                                    // 섬네일이 없던 항목이면 채운다(있으면 그대로 — 같은 내용의 같은 그림이다).
+                if thumb.is_some() && front.thumb.is_none() && front.thumb_ref.is_none() {
+                    front.thumb = thumb;
+                }
+                return Pushed::Promoted;
+            }
+        }
         // ① 맨 위의 다음 장면인가(재게시 · 부분→완본) — 교체.
         if let Some(front) = self.items.front() {
             if is_next_scene(front, &snap, now_ms) {
@@ -672,7 +706,15 @@ impl History {
             }
         }
         // ①b 재적재 에코(부분 게시) — 기대한 원본의 부분집합이면 원본 승격(한 번만).
-        if let Some(src) = self.pending_echo.take() {
+        //   ★ 수신 항목은 에코가 아니다(12-26) — 기대를 꺼내지 않고 넘긴다. 종전에는 에코를 기다리는 사이 다른
+        //   기기가 같은 내용을 보내면 그것이 로컬 항목의 승격으로 끝났고(기기별 항목이 안 생김), 기대도 소비돼
+        //   곧이어 온 진짜 에코가 에코로 판정되지 않았다.
+        let echo = if remote_origin(snap.source_app.as_deref()).is_none() {
+            self.pending_echo.take()
+        } else {
+            None
+        };
+        if let Some(src) = echo {
             if let Some(i) = self
                 .items
                 .iter()
@@ -698,10 +740,11 @@ impl History {
             let mut it = self.items.remove(i).unwrap_or_else(|| unreachable!());
             it.copies += 1;
             it.scene_ms = 0; // 승격 = 확정된 내용(다음 장면 창을 닫는다).
-                             // 승격은 기존 썸네일 유지 — 새로 왔으면(설정을 켠 뒤 재복사 등) 채운다.
-            if thumb.is_some() {
+                             // 승격은 기존 섬네일 유지 — 없던 항목만 채운다(설정을 켠 뒤 재복사 등). ★ 12-26: 종전에는 섬네일이
+                             //   오면 늘 갈아 끼웠다 — 같은 내용이면 같은 그림인데, 셸이 그때마다 PNG로 다시 인코드하고 본문을
+                             //   다시 해시해 저장했다(같은 그림을 다시 복사할 때마다 화면 스레드에서).
+            if thumb.is_some() && it.thumb.is_none() && it.thumb_ref.is_none() {
                 it.thumb = thumb;
-                it.thumb_ref = None; // 새 화소 — PNG는 셸이 다시 만든다.
             }
             self.items.push_front(it);
             return Pushed::Promoted;
@@ -1414,5 +1457,131 @@ mod residency_tests {
         assert!(h.get_by_id(1).unwrap().reps[0].data.is_empty());
         assert_eq!(h.get_by_id(2).unwrap().reps[0].data.len(), big);
         assert_eq!(h.get_by_id(3).unwrap().reps[0].data.len(), big);
+    }
+    /// 에코를 기다리는 사이 다른 기기가 같은 내용을 보냈다 — 그 기기의 항목으로 남고, 기대는 남아
+    /// 곧이어 온 진짜 에코가 승격으로 끝난다(협업 세션 재현 · 12-26).
+    #[test]
+    fn remote_copy_of_same_content_is_not_taken_for_the_echo() {
+        let rep = |f: &str, d: &[u8]| RawRep {
+            format: f.into(),
+            data: d.to_vec(),
+        };
+        let snap = |src: &str, reps: Vec<RawRep>| ClipSnapshot {
+            reps,
+            source_app: Some(src.into()),
+            concealed: false,
+            seq: 0,
+        };
+        for body in [
+            vec![rep("public.utf8-plain-text", b"hello")],
+            vec![
+                rep("public.utf8-plain-text", b"hello"),
+                rep("public.html", b"<b>hello</b>"),
+            ],
+        ] {
+            let mut h = History::new(10);
+            let push = |h: &mut History, src: &str, at: u64| {
+                h.push_owned_at(
+                    snap(src, body.clone()),
+                    ClipKind::Text,
+                    "hello".into(),
+                    None,
+                    at,
+                )
+            };
+            assert_eq!(push(&mut h, "app", 1_000), Pushed::New);
+            h.expect_echo(0);
+            assert_eq!(push(&mut h, "⇄ PC2", 1_100), Pushed::New);
+            assert_eq!(h.len(), 2);
+            assert_eq!(
+                h.get(0).and_then(|it| it.source_app.clone()).as_deref(),
+                Some("⇄ PC2")
+            );
+            assert!(h.echo_pending(), "기대는 남는다");
+            // 진짜 에코(로컬) — 새 항목이 아니다.
+            assert_eq!(push(&mut h, "app", 1_200), Pushed::Promoted);
+            assert_eq!(h.len(), 2);
+            assert!(!h.echo_pending());
+        }
+        // 받은 항목을 고른 게시의 에코는 로컬 이름으로 온다 — 그 항목의 승격이다.
+        let mut h = History::new(10);
+        let body = vec![rep("public.utf8-plain-text", b"from-pc2")];
+        assert_eq!(
+            h.push_owned_at(
+                snap("⇄ PC2", body.clone()),
+                ClipKind::Text,
+                "x".into(),
+                None,
+                1_000
+            ),
+            Pushed::New
+        );
+        h.expect_echo(0);
+        assert_eq!(
+            h.push_owned_at(
+                snap("Finder", body),
+                ClipKind::Text,
+                "x".into(),
+                None,
+                1_100
+            ),
+            Pushed::Promoted
+        );
+        assert_eq!(h.len(), 1);
+        assert_eq!(
+            h.get(0).and_then(|it| it.source_app.clone()).as_deref(),
+            Some("⇄ PC2")
+        );
+    }
+
+    /// ★ 맨 앞 항목을 고른 게시의 되읽기는 항목을 갈지 않는다(12-26) — 저장소 재기록이 따라붙지 않게.
+    #[test]
+    fn echo_of_front_item_promotes_without_replacing() {
+        let rep = |f: &str, d: &[u8]| RawRep {
+            format: f.into(),
+            data: d.to_vec(),
+        };
+        let snap = |reps: Vec<RawRep>| ClipSnapshot {
+            reps,
+            source_app: Some("app".into()),
+            concealed: false,
+            seq: 0,
+        };
+        let mut h = History::new(10);
+        let body = vec![
+            rep("public.utf8-plain-text", b"hello"),
+            rep("public.html", b"<b>hello</b>"),
+        ];
+        assert_eq!(
+            h.push_owned_at(
+                snap(body.clone()),
+                ClipKind::Text,
+                "hello".into(),
+                None,
+                1_000
+            ),
+            Pushed::New
+        );
+        let id = h.get(0).map(|it| it.id);
+        // 고른 뒤 같은 내용이 되읽힌다 — 종전에는 Replaced(셸이 통째로 다시 저장).
+        h.expect_echo(0);
+        assert_eq!(
+            h.push_owned_at(
+                snap(body.clone()),
+                ClipKind::Text,
+                "hello".into(),
+                None,
+                1_500
+            ),
+            Pushed::Promoted
+        );
+        assert_eq!(h.len(), 1);
+        assert_eq!(h.get(0).map(|it| it.id), id);
+        assert!(!h.echo_pending(), "기대한 에코는 소비됐다");
+        // 에코를 기대하지 않은 같은 바이트 재게시는 종전 그대로(다음 장면 = 교체).
+        assert_eq!(
+            h.push_owned_at(snap(body), ClipKind::Text, "hello".into(), None, 1_600),
+            Pushed::Replaced
+        );
     }
 }

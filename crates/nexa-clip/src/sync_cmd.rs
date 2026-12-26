@@ -539,13 +539,14 @@ pub(crate) fn run_peer(
                                                 crate::syncitem::from_reps(&reps)
                                                     .map(|p| crate::syncitem::hash(&p))
                                             };
-                                            let _ = proxy.send_event(
-                                                crate::tray_cmd::ShellEvent::SyncItem {
-                                                    from: peer_name.clone(),
-                                                    summary: crate::syncitem::describe(&parts),
-                                                    reps,
-                                                    skip_hash,
-                                                },
+                                            // 셸에 닿기 전에 준비 스레드가 섬네일을 만든다(이 스레드는 기다리지 않는다).
+                                            let summary = crate::syncitem::describe(&parts);
+                                            crate::tray_cmd::hand_remote(
+                                                &proxy,
+                                                peer_name.clone(),
+                                                reps,
+                                                summary,
+                                                skip_hash,
                                             );
                                         }
                                     }

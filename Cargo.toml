@@ -62,6 +62,31 @@ codegen-units = 1
 panic = "abort"
 strip = "symbols"
 
+# ★ 암호 원어와 그 호출 크레이트는 릴리스에서도 **속도 최적화**(12-26 · T-111) — `opt-level = "z"`로는
+#   SHA-256 약 245MB/초 · ChaCha20-Poly1305 봉인 약 150MB/초였다(mac Intel 실측 · 표본). 큰 그림을 복사할
+#   때 저장(blob 해시 + 봉인)이 화면 스레드를 그만큼 멈췄다(24MB 한 장 약 0.3초). AEAD 제네릭은 호출한
+#   크레이트에 단형화되므로 nclip-store · nclip-sync도 같이 올린다(아래 dev 교훈과 같다).
+[profile.release.package.sha2]
+opt-level = 3
+[profile.release.package.chacha20poly1305]
+opt-level = 3
+[profile.release.package.chacha20]
+opt-level = 3
+[profile.release.package.poly1305]
+opt-level = 3
+[profile.release.package.cipher]
+opt-level = 3
+[profile.release.package.universal-hash]
+opt-level = 3
+[profile.release.package.aead]
+opt-level = 3
+[profile.release.package.inout]
+opt-level = 3
+[profile.release.package.nclip-store]
+opt-level = 3
+[profile.release.package.nclip-sync]
+opt-level = 3
+
 # ★ debug 빌드에서도 암호 원어는 최적화한다(T-16 · 08-31 실기 "시작 수 초 블록") —
 #   ChaCha20-Poly1305가 opt-level 0에선 ~10MB/s라 blob 복원이 시작을 잡아먹는다.
 #   release는 무관 · 테스트/실기 체감만 바꾼다.

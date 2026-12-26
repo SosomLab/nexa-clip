@@ -64,6 +64,217 @@ fn make_thumb(reps: &[RawRep]) -> Option<(u32, u32, Vec<u8>)> {
     decode_image(reps, THUMB_SIDE)
 }
 
+/// `ui.image_preview`의 마지막으로 본 값 — 화면 스레드 밖에서 섬네일을 미리 만들지 정한다([`pre_thumb`]).
+static PREVIEW_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// ★ 그림 항목의 섬네일을 **화면 스레드 밖에서** 미리 만든다(12-26 · T-111) — 준비 스레드([`start_prep`])가
+/// 부른다. 감시 스레드나 동기화 세션 스레드에서 부르지 않는다(디코드를 기다리는 동안 그 스레드의 일이 선다).
+///
+/// 종전에는 캡처 뒤처리(`Shell::on_captured`)가 화면 스레드에서 디코드 워커를 띄우고 끝나기를 기다렸다.
+/// 실측(mac · 릴리스 빌드 · 전용 파스텔보드): 그림 한 장에 0.3~0.6초, 그동안 창·팝업·단축키가 멈췄다.
+/// 그림을 복사한 직후 팝업을 열거나 붙여넣으려 할 때가 바로 그 구간이다.
+///
+/// 그림 종류가 아니거나 미리보기가 꺼져 있으면 만들지 않는다(`None`). 같은 그림이 연달아 오면(다시 게시 ·
+/// 우리 게시의 되읽기) 방금 만든 것을 다시 쓴다 — 디코드 워커를 또 띄우지 않는다.
+pub(crate) fn pre_thumb(reps: &[RawRep]) -> crate::capq::PreThumb {
+    use std::sync::atomic::Ordering::Relaxed;
+    if !PREVIEW_ON.load(Relaxed) {
+        return None;
+    }
+    let names: Vec<&str> = reps.iter().map(|r| r.format.as_str()).collect();
+    if nclip_core::capture::classify(&names) != nclip_core::ClipKind::Image {
+        return None;
+    }
+    let fp = thumb_source_fp(reps);
+    let lock = || {
+        PRE_LAST
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    };
+    // ★ 잠금은 확인과 저장 때만 쥔다 — 디코드(최악 수 초)를 쥔 채 돌리면 화면 스레드의 [`forget_pre_thumb`]가
+    //   그동안 선다(협업 세션 재현: 이력이 상한일 때 그림마다 화면 멈춤 약 1.1초 · 디버그).
+    if let Some((f, t)) = lock().as_ref() {
+        if *f == fp {
+            return t.clone();
+        }
+    }
+    let gen = PRE_GEN.load(Relaxed);
+    let made = Some(make_thumb(reps));
+    // 만드는 사이에 잊으라는 요청이 왔으면 남기지 않는다(이 한 건에는 그대로 쓴다 — 셸이 받아 판정한다).
+    //   만들지 못한 것(디코드 실패 · 시한)도 남기지 않는다 — 같은 그림이 다시 오면 다시 해 본다.
+    if PRE_GEN.load(Relaxed) == gen && matches!(made, Some(Some(_))) {
+        *lock() = Some((fp, made.clone()));
+    }
+    made
+}
+
+/// 방금 미리 만든 섬네일 한 장(지문 · 결과) — 같은 그림이 연달아 올 때 다시 디코드하지 않으려는 것.
+static PRE_LAST: std::sync::Mutex<Option<(u64, crate::capq::PreThumb)>> =
+    std::sync::Mutex::new(None);
+
+/// [`forget_pre_thumb`]가 불린 횟수 — 디코드 중에 불렸는지 준비 스레드가 안다.
+static PRE_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// 미리 만든 섬네일을 잊는다 — 이력에 들이지 않은 캡처(감시 끔 · 제외 앱 · 민감)의 그림이 메모리에 남지 않게.
+fn forget_pre_thumb() {
+    PRE_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    *PRE_LAST
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+}
+
+/// 준비 스레드에 넘기는 일.
+enum PrepJob {
+    /// 감시가 받는 줄([`crate::capq`])에 스냅숏을 넣었다.
+    Local,
+    /// 동기화로 항목을 받았다.
+    Remote {
+        from: String,
+        reps: Vec<RawRep>,
+        summary: String,
+        skip_hash: Option<u64>,
+    },
+}
+
+static PREP_TX: std::sync::OnceLock<std::sync::mpsc::Sender<PrepJob>> = std::sync::OnceLock::new();
+
+/// ★ 준비 스레드(12-26 · T-111) — 캡처·수신 항목이 화면 스레드에 닿기 **전에** 섬네일을 만든다.
+///
+/// 감시 스레드와 동기화 세션 스레드는 일을 넘기고 바로 돌아간다. 이 스레드 하나가 온 순서대로 처리하므로
+/// 이력에 들어가는 순서는 그대로다 — 그림 바로 뒤의 복사는 그 그림의 디코드가 끝난 뒤에 나타난다(늦을 뿐
+/// 빠지지 않는다).
+fn start_prep(proxy: winit::event_loop::EventLoopProxy<ShellEvent>) {
+    let (tx, rx) = std::sync::mpsc::channel::<PrepJob>();
+    let spawned = std::thread::Builder::new()
+        .name("nclip-prep".into())
+        .spawn(move || {
+            for job in rx {
+                match job {
+                    PrepJob::Local => {
+                        // 한 번에 하나 — 넣을 때마다 일이 하나씩 온다(합쳐진 것은 빈 채로 지나간다). 줄을 끝까지 비우면
+                        //   그 사이에 온 수신 항목보다 뒤의 로컬 복사가 먼저 들어가 순서가 바뀐다.
+                        if let Some(snap) = crate::capq::inbox_pop() {
+                            // 줄의 맨 뒤와 같은 내용이면 합쳐질 뿐이다 — 만들지 않는다.
+                            let pre = if crate::capq::is_back_same(&snap) {
+                                None
+                            } else {
+                                pre_thumb(&snap.reps)
+                            };
+                            if crate::capq::push(*snap, pre) {
+                                let _ = proxy.send_event(ShellEvent::Captured);
+                            }
+                        }
+                    }
+                    PrepJob::Remote {
+                        from,
+                        reps,
+                        summary,
+                        skip_hash,
+                    } => {
+                        let pre = pre_thumb(&reps);
+                        let _ = proxy.send_event(ShellEvent::SyncItem {
+                            from,
+                            reps,
+                            summary,
+                            skip_hash,
+                            pre,
+                        });
+                    }
+                }
+            }
+        });
+    match spawned {
+        Ok(_) => {
+            let _ = PREP_TX.set(tx);
+        }
+        Err(e) => eprintln!("준비 스레드 생성 실패({e}) — 섬네일은 화면 스레드에서 만듭니다"),
+    }
+}
+
+/// 감시 스레드: 잡은 스냅숏을 넘긴다. 준비 스레드가 없으면 셸에 바로 준다(섬네일은 셸이 만든다).
+fn hand_captured(snap: ClipSnapshot, proxy: &winit::event_loop::EventLoopProxy<ShellEvent>) {
+    match PREP_TX.get() {
+        Some(tx) => {
+            if crate::capq::inbox_push(snap) {
+                let _ = tx.send(PrepJob::Local);
+            }
+        }
+        None => {
+            if crate::capq::push(snap, None) {
+                let _ = proxy.send_event(ShellEvent::Captured);
+            }
+        }
+    }
+}
+
+/// 동기화 세션 스레드: 받은 항목을 넘긴다. 준비 스레드가 없으면 셸에 바로 준다.
+pub(crate) fn hand_remote(
+    proxy: &winit::event_loop::EventLoopProxy<ShellEvent>,
+    from: String,
+    reps: Vec<RawRep>,
+    summary: String,
+    skip_hash: Option<u64>,
+) {
+    let job = PrepJob::Remote {
+        from,
+        reps,
+        summary,
+        skip_hash,
+    };
+    let job = match PREP_TX.get() {
+        Some(tx) => match tx.send(job) {
+            Ok(()) => return,
+            Err(e) => e.0,
+        },
+        None => job,
+    };
+    if let PrepJob::Remote {
+        from,
+        reps,
+        summary,
+        skip_hash,
+    } = job
+    {
+        let _ = proxy.send_event(ShellEvent::SyncItem {
+            from,
+            reps,
+            summary,
+            skip_hash,
+            pre: None,
+        });
+    }
+}
+
+/// 섬네일 원천 표현들의 지문 — 이름 · 길이 · **바이트 전부**(준비 스레드에서 돈다 · 8바이트씩).
+///
+/// ★ 표본(앞뒤 4KB)만 보면 안 된다(12-26 판독) — 무압축 그림(Windows `CF_DIB` · Linux `image/bmp`)은 해상도가
+/// 같으면 길이가 같고, 앞뒤 4KB는 맨 아랫줄·맨 윗줄의 일부일 뿐이다. 같은 화면을 연달아 캡처하면(작업 표시줄 ·
+/// 창 테두리가 그대로) 표본이 같아져 둘째 그림에 첫째 그림의 섬네일이 붙는다.
+fn thumb_source_fp(reps: &[RawRep]) -> u64 {
+    const M: u64 = 0x9e37_79b9_7f4a_7c15;
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    let mut eat = |b: &[u8]| {
+        let mut words = b.chunks_exact(8);
+        for w in &mut words {
+            let v = u64::from_le_bytes([w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]]);
+            h = (h ^ v).wrapping_mul(M);
+            h ^= h >> 32;
+        }
+        for &x in words.remainder() {
+            h = (h ^ u64::from(x)).wrapping_mul(M);
+            h ^= h >> 32;
+        }
+        h = (h ^ (b.len() as u64) ^ 0xff00_0000_0000_0000).wrapping_mul(M);
+        h ^= h >> 32;
+    };
+    for i in nclip_core::capture::thumbnail_sources(reps) {
+        let r = &reps[i];
+        eat(r.format.as_bytes());
+        eat(&r.data);
+    }
+    h
+}
+
 /// 이미지 표현 → RGBA(긴 변 `side` 이하) — 썸네일·미리보기 공용(09-02 K4).
 ///
 /// ★ 후보를 순위순으로 **전부** 시도한다(09-02 실기 — PPT의 PNG는 워커가 못 읽어도
@@ -177,6 +388,8 @@ pub(crate) enum ShellEvent {
         reps: Vec<RawRep>,
         summary: String,
         skip_hash: Option<u64>,
+        /// 동기화 스레드가 미리 만든 섬네일(12-26).
+        pre: crate::capq::PreThumb,
     },
     /// ★ 파일 전송 진행(09-12 · DR-30) — 펌프 스레드가 250ms 간격으로 깨운다(패널·배지·트레이 갱신).
     XferTick,
@@ -388,9 +601,8 @@ pub(crate) fn xfer_policy(conf: &Settings) -> crate::xfer::Policy {
 
 /// 이 OS의 붙여넣기 키 표기(알림 문구).
 /// ★ 시험 격리(12-13 · T-96 후속 동기화 실측) — `NEXA_CLIP_TEST_ISOLATE`가 있으면 이 인스턴스는
-/// **실제 클립보드 내용을 이력에 들이지도, 클립보드에 쓰지도 않는다**(감시 스레드는 뜨고 OS 클립보드를 읽는다 —
-/// 버리는 것은 읽은 뒤다 · T-108): ① 감시가 잡은 스냅숏을 버린다(사용자가 복사한 것이 시험
-/// 프로필 이력·시험 피어로 가지 않는다) ② 동기화로 받은 항목을 이력에만 넣고 게시하지 않는다(사용자
+/// **실제 클립보드 내용을 이력에 들이지도, 클립보드에 쓰지도 않는다**: ① 감시를 띄우지 않는다(12-26 — 종전에는
+/// 띄워서 읽은 뒤 버렸다 · T-108. 사용자가 복사한 것이 시험 프로필 이력·시험 피어로 가지 않고, 읽기조차 없다) ② 동기화로 받은 항목을 이력에만 넣고 게시하지 않는다(사용자
 /// 클립보드를 덮지 않는다 · 파일 사전 캐시 완료 게시 포함). 기동 명령 `clip.push`는 그대로 이력·전파를
 /// 탄다 — 같은 PC의 격리 프로필 두 개로 동기화 경로를 비접촉 실측하는 용도(`scripts/sync-cmd-e2e.sh`).
 /// 사용자가 직접 고른 붙여넣기·복사 동작은 막지 않는다(시험은 그 키를 보내지 않는다).
@@ -566,6 +778,9 @@ struct Shell {
     sync_on: Option<bool>,
     /// ★ LAN 직결 세션이 하나라도 있는가(10-04 · T-59) — 트레이 좌하단 파랑 점.
     lan_on: bool,
+    /// ★ 화면 스레드 밖에서 미리 만든 섬네일(12-26 · [`pre_thumb`]) — 캡처·수신 처리 직전에 싣고
+    ///   [`Shell::on_captured`]가 가져간다.
+    pre: crate::capq::PreThumb,
     /// ★ 마지막 **로컬** 캡처 시각(10-04) — 클립보드 다리의 되쓰기 흡수 창([`BRIDGE_ECHO_WINDOW`]).
     last_local: Option<Instant>,
     /// ★ 맨 앞과 같은 내용이라 건너뛴 연속 횟수(12-12 · 로그 간격용).
@@ -680,12 +895,26 @@ fn run_stack(paste: &mut PlatformPaste, jobs: &[(u64, Vec<RawRep>)], as_: PasteA
     let n = jobs.len();
     let mut done = 0usize;
     for (k, (id, reps)) in jobs.iter().enumerate() {
-        if let Err(e) = nclip_plat::clipboard::set_reps(reps) {
+        // ★ 게시부터 키까지는 한 묶음이다(12-26) — 그 사이 수신 게시가 끼지 않게 주입 표지를 세운다
+        //   ([`wait_inject`]가 본다). 끝나면(성공이든 실패든) 내린다.
+        INJECT_PENDING.store(true, std::sync::atomic::Ordering::SeqCst);
+        // 순번을 올리고 같은 잠금 안에서 쓴다 — 이미 기다림을 지난 수신 게시가 이 게시를 덮지 않는다(밀려 버려진다).
+        crate::cliptext::WRITE_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let posted = {
+            let _order = PUBLISH_ORDER
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            nclip_plat::clipboard::set_reps(reps)
+        };
+        if let Err(e) = posted {
             eprintln!("스택 게시 실패({id}): {e}");
+            note_inject_done();
             continue;
         }
         std::thread::sleep(Duration::from_millis(60));
-        if let Err(e) = paste.restore_and_paste(as_) {
+        let pasted = paste.restore_and_paste(as_);
+        note_inject_done();
+        if let Err(e) = pasted {
             eprintln!("스택 주입 실패({id}): {e:?}");
             continue;
         }
@@ -773,8 +1002,7 @@ fn publish_async(
     use std::sync::atomic::Ordering;
     // 순번은 입력란 복사와 함께 쓴다 — 재시도 중이던 입력란 쓰기가 방금 고른 항목을 덮지 않게.
     use crate::cliptext::WRITE_GEN as GEN;
-    static ORDER: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    static USER_TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    use PUBLISH_ORDER as ORDER;
 
     let mine = GEN.fetch_add(1, Ordering::SeqCst) + 1;
     let spawned = std::thread::Builder::new()
@@ -813,6 +1041,13 @@ fn publish_async(
         eprintln!("클립보드 게시 스레드 생성 실패({e})");
     }
 }
+
+/// 게시 한 번의 순번 확인과 쓰기를 한 묶음으로 만드는 잠금(10-04) — 늦게 깬 낡은 게시가 새 내용을 덮지 않게.
+static PUBLISH_ORDER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// 사용자가 시킨 게시의 차례(12-25) — 고른 순서대로 하나씩. 워커에서 도는 순차 붙여넣기도 도는 내내 쥔다
+/// (12-26 — 그 사이 고른 항목이 게시와 키 사이에 끼지 않게).
+static USER_TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// 사용자 게시가 끝나 붙여넣기 주입을 루프에 청했고, 그 주입이 아직 안 끝났다(12-25).
 /// 세우는 곳 = [`publish_picked`]의 완료 · 내리는 곳 = `Shell::paste_now`의 결과 보고.
@@ -861,6 +1096,24 @@ fn wait_inject() {
         std::thread::sleep(left);
     }
 }
+
+/// ★ 캡처·수신 한 건의 뒤처리가 화면 스레드를 오래 잡았으면 한 줄 남긴다(12-26 · T-111) — 그동안 창 · 팝업 ·
+/// 단축키가 멈춘다. 클립보드 읽기가 느린 것(감시 스레드의 "느린 클립보드 읽기")과 갈라 보기 위한 수치다.
+fn report_slow_capture(what: &str, t0: Instant, bytes: usize) {
+    let ms = t0.elapsed().as_millis();
+    let slow = ms >= SLOW_CAPTURE_MS;
+    if slow || std::env::var_os("NEXA_CLIP_DIAG").is_some() {
+        eprintln!(
+            "[diag {}] {}{what} 처리 {ms}ms · {} KB — 이 동안 화면 스레드가 멈춤(저장 · 목록 갱신)",
+            crate::diag::now_hms(),
+            if slow { "느린 " } else { "" },
+            bytes >> 10
+        );
+    }
+}
+
+/// 이만큼(ms) 넘게 걸린 캡처 뒤처리는 진단 스위치와 무관하게 남긴다.
+const SLOW_CAPTURE_MS: u128 = 200;
 
 /// 원격(동기화)으로 받은 항목의 게시.
 fn publish_remote(reps: Vec<RawRep>) {
@@ -1753,6 +2006,7 @@ impl Shell {
     /// ★ 연결 표시 재판정(09-04 · 10-04 T-59) — `sync_on`: None = 기능 꺼짐 · Some(on) = **릴레이** 연결 여부
     /// (트레이 좌상단 녹색 점 · 툴바 아이콘) · `lan_on` = LAN 직결 세션 ≥ 1(트레이 좌하단 파랑 점).
     fn refresh_sync_indicator(&mut self) {
+        nclip_plat::watch::set_sync_peers(crate::sync_cmd::has_peers());
         use crate::main_win::SyncMode;
         use crate::sync_cmd::SyncStatus as S;
         // ★ 09-04 사용자: 트레이 배지·툴바 아이콘은 **릴레이 연결** 기준(None = 네트워크 미연결 상태) ·
@@ -1880,10 +2134,16 @@ impl Shell {
     /// 캡처(감시) 또는 원격 항목(`remote = Some(기기명)`)을 이력에 넣는다 — 게이트·요약·썸네일·
     /// 영속·화면 갱신은 공용. ★ 우리 복사만 다른 기기로 전파한다(09-04 · DR-6).
     fn on_captured(&mut self, mut snap: Box<ClipSnapshot>, remote: Option<&str>) {
+        // 미리 만든 섬네일은 이 한 건의 것이다 — 어느 길로 빠져나가든 남기지 않는다.
+        let pre = self.pre.take();
         // ★ 감시 끄기(09-04) — 로컬 캡처만 버린다(수신 항목은 감시가 아니라 동기화).
         if self.watch_off && remote.is_none() {
+            forget_pre_thumb();
             return;
         }
+        // 감시에 동기화 상대가 있는지 알려 둔다(12-26 — mac은 원격 데스크톱이 올린 그림을 읽기 전에 동기화를 기다린다).
+        //   연결 표시 재판정([`Shell::refresh_sync_indicator`])도 알리지만, 그 사이의 변화를 여기서 한 번 더 메운다.
+        nclip_plat::watch::set_sync_peers(crate::sync_cmd::has_peers());
         // ★ Nautilus 레거시 표식(T-55 · 10-04) — 평문 내용에 실린 파일 복사를 파일 표현으로 올린다.
         if nclip_core::capture::promote_nautilus_text(&mut snap.reps) {
             println!("캡처: 평문에 실린 파일 표식(nautilus-clipboard) → 파일 항목으로 올림");
@@ -1981,8 +2241,13 @@ impl Shell {
             .parse()
             .unwrap_or(8);
         self.paste_auto = self.app.conf.state.get("paste.auto") == "on";
+        PREVIEW_ON.store(
+            self.app.conf.state.get("ui.image_preview") == "on",
+            std::sync::atomic::Ordering::Relaxed,
+        );
         // 게이트 — `watch`와 같은 정책. 막힌 것은 이력에도 안 들어간다.
         if self.gate.blocks(&snap).is_some() {
+            forget_pre_thumb();
             return;
         }
         // ★ 내용이 하나도 없는 캡처는 항목이 아니다(12-22) — 표현 이름만 있고 바이트가 전부 0(다른 앱이 지연 제공하는
@@ -2038,7 +2303,11 @@ impl Shell {
         ) && self.app.conf.state.get("ui.image_preview") == "on")
             .then(|| match html_pic {
                 Some((w, h, rgba)) => nclip_core::img::downscale_rgba(w, h, &rgba, THUMB_SIDE),
-                None => make_thumb(&snap.reps),
+                // 화면 스레드 밖에서 미리 만든 것이 있으면 그것을 쓴다(12-26) — 없을 때만 여기서 만든다.
+                None => match pre {
+                    Some(made) => made,
+                    None => make_thumb(&snap.reps),
+                },
             })
             .flatten();
         // ★ 캐시 에코(09-12 · 2PC 연쇄 차단): 원격 파일 약속을 캐시에서 게시하면 감시가 그 `CF_HDROP`을
@@ -2507,18 +2776,26 @@ impl Shell {
             jobs.push((*id, reps));
         }
         // ★ 게시 → 주입 → 쉼의 반복은 항목마다 수백 ms다 — Linux는 통째로 워커에서 돌린다(10-05 · T-41 ④).
-        //   다른 OS는 포그라운드 창 API가 UI 스레드를 요구할 수 있어 종전대로 그 자리에서.
-        #[cfg(target_os = "linux")]
+        //   mac도 워커에서(12-26 · T-107) — 앱 활성화(`NSRunningApplication`)와 키 게시(`CGEventPost`)는 스레드를
+        //   가리지 않는다. Windows는 포그라운드 전환이 UI 스레드의 입력 연결을 쓰므로 종전대로 그 자리에서.
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
             let mut paste = self.paste.detached();
             let spawned = std::thread::Builder::new()
                 .name("nclip-paste-stack".into())
-                .spawn(move || run_stack(&mut paste, &jobs, as_, newline));
+                .spawn(move || {
+                    // 고른 항목의 게시와 같은 차례를 쓴다 — 도는 동안 고른 것은 끝난 뒤에 올라간다.
+                    let _turn = USER_TURN
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    wait_inject();
+                    run_stack(&mut paste, &jobs, as_, newline);
+                });
             if let Err(e) = spawned {
                 eprintln!("순차 붙여넣기: 워커 생성 실패({e})");
             }
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         run_stack(&mut self.paste, &jobs, as_, newline);
     }
 
@@ -2987,6 +3264,8 @@ impl Shell {
     ///   |---|---|
     ///   | `clip.push:<글>` | 글 한 항목을 **캡처 경로 그대로**(`on_captured`) 이력에 넣는다 — 팝업이 떠 있으면 이력 변경 통지가 간다 |
     ///   | `clip.pushn:<바이트>` | 그 크기의 글 한 항목(`pushn-<바이트>-xxx…` · 상한 64MiB)을 같은 길로 넣는다 — 큰 항목 전파 시험(env 길이 한계 때문에 내용 대신 크기) |
+    ///   | `clip.pick:<n>` · `clip.stack:<n>` | n번 항목을 골라 게시 · 앞의 n개를 순차 붙여넣기 — **시험용 파스텔보드에서만**(mac `NEXA_CLIP_TEST_PASTEBOARD` · 키는 보내지 않는다) |
+    ///   | `clip.dump:<파일>` | 이력의 라벨을 최신부터(`rows=` · `<순번>=<라벨>`) |
     ///   | `popup.open` | 팝업을 연다(포커스 기억·커서 위치 없이 · 포커스를 잃어도 닫히지 않는다) |
     ///   | `popup.key:up` · `popup.key:down` | 선택 한 칸(실제 ↑/↓와 같은 본문) |
     ///   | `popup.key:rich` · `popup.key:compact` · `popup.key:plain` | 보기 전환(`key.view_*`와 같은 본문 · `ui.popup_view` 저장) |
@@ -3000,11 +3279,18 @@ impl Shell {
     fn startup_cmd(&mut self, el: &ActiveEventLoop, id: &str) {
         println!("기동 명령: {id}");
         if let Some(text) = id.strip_prefix("clip.push:") {
-            let snap = ClipSnapshot {
-                reps: vec![nclip_core::RawRep {
+            // 시험용 파스텔보드에서는 이 OS의 평문 이름으로 넣는다(12-26) — 게시했다 되읽을 때 이름이 같아야
+            // 에코 승격이 선다(`text/plain`은 mac 파스텔보드를 지나면 `dyn.…` 이름이 된다).
+            let reps = if nclip_plat::clipboard::test_sandboxed() {
+                nclip_plat::clipboard::plain_text_reps(text)
+            } else {
+                vec![nclip_core::RawRep {
                     format: "text/plain".to_string(),
                     data: text.as_bytes().to_vec(),
-                }],
+                }]
+            };
+            let snap = ClipSnapshot {
+                reps,
                 source_app: None,
                 concealed: false,
                 seq: 0,
@@ -3026,6 +3312,46 @@ impl Shell {
                 seq: 0,
             };
             self.on_captured(Box::new(snap), None);
+        } else if let Some(arg) = id.strip_prefix("clip.pick:") {
+            // ★ 항목을 골라 게시한다(12-26) — 시험용 파스텔보드에서만(실제 클립보드와 키 주입을 건드리지 않는다).
+            if !nclip_plat::clipboard::test_sandboxed() {
+                eprintln!("기동 명령: clip.pick은 시험용 파스텔보드(NEXA_CLIP_TEST_PASTEBOARD)에서만 — 무시");
+            } else if let Ok(i) = arg.parse::<usize>() {
+                println!("[{}] 고르기: {i}번", crate::diag::now_hms());
+                self.paste.capture_focus();
+                let t0 = Instant::now();
+                self.pick(i, PasteAs::Original);
+                println!("고르기 처리: 화면 스레드 {}ms", t0.elapsed().as_millis());
+            }
+        } else if let Some(arg) = id.strip_prefix("clip.stack:") {
+            // ★ 앞에서 n개를 순차 붙여넣기(12-26) — 시험용 파스텔보드에서만.
+            if !nclip_plat::clipboard::test_sandboxed() {
+                eprintln!("기동 명령: clip.stack은 시험용 파스텔보드(NEXA_CLIP_TEST_PASTEBOARD)에서만 — 무시");
+            } else {
+                let n = arg.parse::<usize>().unwrap_or(0);
+                let ids: Vec<u64> = (0..n)
+                    .filter_map(|i| self.history.get(i))
+                    .map(|it| it.id)
+                    .collect();
+                self.paste.capture_focus();
+                let t0 = Instant::now();
+                self.paste_stack(&ids, PasteAs::Original, false);
+                println!(
+                    "순차 붙여넣기 요청: 화면 스레드 {}ms",
+                    t0.elapsed().as_millis()
+                );
+            }
+        } else if let Some(path) = id.strip_prefix("clip.dump:") {
+            // 이력의 라벨을 최신부터 한 줄씩(12-26).
+            let mut out = format!("rows={}\n", self.history.len());
+            for i in 0..self.history.len() {
+                if let Some(it) = self.history.get(i) {
+                    out.push_str(&format!("{i}={}\n", it.label));
+                }
+            }
+            if let Err(e) = std::fs::write(path, out) {
+                eprintln!("기동 명령: 덤프 실패 — {path}: {e}");
+            }
         } else if id == "popup.open" {
             if !self.popup.is_open() {
                 self.prep_popup();
@@ -3366,8 +3692,12 @@ impl ApplicationHandler<ShellEvent> for Shell {
             }
             ShellEvent::Captured => {
                 // 깨움 하나에 하나씩 — 줄이 비었으면(같은 내용으로 합쳐짐 · 상한으로 버려짐) 할 일이 없다.
-                if let Some(snap) = crate::capq::pop() {
+                if let Some((snap, pre)) = crate::capq::pop() {
+                    self.pre = pre;
+                    let t0 = Instant::now();
+                    let bytes: usize = snap.reps.iter().map(|r| r.data.len()).sum();
                     self.on_captured(snap, None);
+                    report_slow_capture("캡처", t0, bytes);
                 }
                 let (dropped, merged) = crate::capq::take_counts();
                 if dropped > 0 {
@@ -3381,7 +3711,14 @@ impl ApplicationHandler<ShellEvent> for Shell {
                 reps,
                 summary,
                 skip_hash,
-            } => self.apply_remote(&from, reps, &summary, skip_hash),
+                pre,
+            } => {
+                self.pre = pre;
+                let t0 = Instant::now();
+                let bytes: usize = reps.iter().map(|r| r.data.len()).sum();
+                self.apply_remote(&from, reps, &summary, skip_hash);
+                report_slow_capture("수신", t0, bytes);
+            }
             ShellEvent::Recent(i) => self.repost(i),
             ShellEvent::XferTick => self.on_xfer_tick(),
             ShellEvent::XferDone { item_id } => self.on_xfer_done(item_id),
@@ -3725,23 +4062,28 @@ pub(crate) fn run() {
         eprintln!("런처 항목 설치 실패: {e}");
     }
 
+    // 준비 스레드 — 캡처·수신 항목의 섬네일을 화면 스레드 밖에서(감시를 띄우지 않는 격리 시험에서도 수신은 온다).
+    start_prep(el.create_proxy());
     // 감시 — 스냅숏을 통째로 셸에 넘긴다(게이트·이력은 메인 루프가).
     let mut watch = PlatformWatch::new();
-    if matches!(watch.capability(), WatchCapability::Supported { .. }) {
+    if test_isolated() {
+        // ★ 12-26: 감시 자체를 띄우지 않는다 — 종전에는 띄워서 읽은 뒤 버렸다(T-108). 원격 데스크톱이 올린
+        //   지연 제공 내용이면 그 읽기만으로 원격 채널에 요청이 나간다(시험이 사용자의 세션을 건드린다).
+        println!(
+            "시험 격리: 켜짐(NEXA_CLIP_TEST_ISOLATE) — 클립보드 감시를 띄우지 않고(읽지 않음) 클립보드에 쓰지도 않습니다(수신 게시 생략)"
+        );
+    } else if matches!(watch.capability(), WatchCapability::Supported { .. }) {
         let proxy = el.create_proxy();
-        if test_isolated() {
+        if let Some(name) = nclip_plat::watch_test_pasteboard() {
             println!(
-                "시험 격리: 켜짐(NEXA_CLIP_TEST_ISOLATE) — 실제 클립보드 내용을 이력에 들이지 않고 클립보드에 쓰지도 않습니다(감시가 읽은 스냅숏은 버림 · 수신 게시 생략)"
+                "시험용 파스텔보드: {name}(NEXA_CLIP_TEST_PASTEBOARD) — 시스템 클립보드를 읽지도 쓰지도 않고 붙여넣기 키도 보내지 않습니다"
             );
         }
         match watch.start(Box::new(move |snap| {
-            // ★ 시험 격리(12-13) — 실제 클립보드에서 잡힌 것은 시험 프로필에 들이지 않는다.
-            if test_isolated() {
-                return;
-            }
             // ★ 스냅숏은 상한 있는 줄에(12-12) — 같은 내용의 연속은 합치고, 새 칸이 생겼을 때만 깨운다.
-            if has_content(&snap.reps) && crate::capq::push(snap) {
-                let _ = proxy.send_event(ShellEvent::Captured);
+            // ★ 넘기고 바로 돌아간다 — 섬네일은 준비 스레드가 만든다(여기서 기다리면 그 사이의 복사를 놓친다).
+            if has_content(&snap.reps) {
+                hand_captured(snap, &proxy);
             }
         })) {
             Ok(()) => println!("클립보드 감시: ok — 잡힌 항목이 트레이 메뉴에 쌓입니다"),
@@ -3870,6 +4212,7 @@ pub(crate) fn run() {
         paste_auto,
         sync_on: None,
         lan_on: false,
+        pre: None,
         last_local: None,
         repeat_skips: 0,
         own_image: None,
@@ -3958,6 +4301,22 @@ mod tests {
             log_item_as(nclip_core::ClipKind::Text, secret, true),
             format!("\"{secret}\"")
         );
+    }
+
+    /// 무압축 그림 둘 — 길이와 앞뒤 4KB가 같고 가운데만 다르다. 지문은 달라야 한다(앞 그림의 섬네일이 붙지 않게).
+    #[test]
+    fn thumb_source_fp_sees_the_middle_of_same_sized_pictures() {
+        let pic = |mid: u8| {
+            let mut data = vec![0x11u8; 64 * 1024];
+            data[32 * 1024] = mid;
+            vec![RawRep {
+                format: "public.png".into(),
+                data,
+            }]
+        };
+        assert!(!nclip_core::capture::thumbnail_sources(&pic(1)).is_empty());
+        assert_ne!(thumb_source_fp(&pic(1)), thumb_source_fp(&pic(2)));
+        assert_eq!(thumb_source_fp(&pic(3)), thumb_source_fp(&pic(3)));
     }
 
     /// ★ 이력에서 빠진 항목은 검색 색인·섬네일 캐시에서도 빠진다(12-11 — 상한 축출 길이 색인을 안 지워

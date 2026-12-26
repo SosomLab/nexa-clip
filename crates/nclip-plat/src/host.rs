@@ -10,6 +10,23 @@ pub fn hostname() -> Option<String> {
     imp::hostname().filter(|s| !s.trim().is_empty())
 }
 
+/// 지금 로컬 시각 `HH:MM:SS.mmm`(std만 · 진단 줄 접두).
+#[must_use]
+pub fn now_hms() -> String {
+    let d = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    let secs = i64::try_from(d.as_secs()).unwrap_or(0) + i64::from(utc_offset_secs());
+    let day = secs.rem_euclid(86_400);
+    format!(
+        "{:02}:{:02}:{:02}.{:03}",
+        day / 3600,
+        (day % 3600) / 60,
+        day % 60,
+        d.subsec_millis()
+    )
+}
+
 /// ★ 지금 시스템 UTC 오프셋(초 · 동쪽 양수 · 11-08 S9 로그 시각 표시용) — 외부 crate 0.
 /// Unix = `localtime_r`의 `tm_gmtoff` · Windows = `GetTimeZoneInformation`(Bias + 표준/DST Bias). 실패 = 0(UTC).
 #[must_use]

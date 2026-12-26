@@ -29,12 +29,18 @@ const MAX_BYTES: usize = 64 << 20;
 #[derive(Default)]
 pub(crate) struct CapQueue {
     items: VecDeque<Box<ClipSnapshot>>,
+    /// 줄의 각 칸에 딸린 **미리 만든 섬네일**(12-26 · `items`와 같은 순서 · 같은 길이).
+    pres: VecDeque<PreThumb>,
     bytes: usize,
     /// 상한 때문에 버린 누적 개수(로그용).
     dropped: u64,
     /// 맨 뒤와 같은 내용이라 합친 누적 개수(로그용).
     merged: u64,
 }
+
+/// 감시 스레드가 미리 만들어 둔 섬네일(12-26) — 바깥 `None` = 만들지 않았다(셸이 필요하면 만든다) ·
+/// `Some(None)` = 만들어 봤지만 안 됐다(다시 시도하지 않는다) · `Some(Some(..))` = (가로, 세로, RGBA).
+pub(crate) type PreThumb = Option<Option<(u32, u32, Vec<u8>)>>;
 
 fn snap_bytes(s: &ClipSnapshot) -> usize {
     s.reps.iter().map(|r| r.data.len()).sum()
@@ -51,15 +57,23 @@ fn same_reps(a: &ClipSnapshot, b: &ClipSnapshot) -> bool {
 
 impl CapQueue {
     /// 스냅숏을 줄에 넣는다. 반환 = **셸을 깨워야 하는가**(새 칸이 생겼을 때만).
+    #[cfg(test)]
     pub(crate) fn push(&mut self, snap: ClipSnapshot) -> bool {
-        if self.items.back().is_some_and(|last| same_reps(last, &snap)) {
+        self.push_with(snap, None)
+    }
+
+    /// 스냅숏과 미리 만든 섬네일을 함께 넣는다. 반환 = 셸을 깨워야 하는가.
+    pub(crate) fn push_with(&mut self, snap: ClipSnapshot, pre: PreThumb) -> bool {
+        if self.is_back_same(&snap) {
             self.merged += 1;
             return false;
         }
         self.bytes += snap_bytes(&snap);
         self.items.push_back(Box::new(snap));
+        self.pres.push_back(pre);
         while self.items.len() > MAX_ITEMS || (self.bytes > MAX_BYTES && self.items.len() > 1) {
             if let Some(old) = self.items.pop_front() {
+                self.pres.pop_front();
                 self.bytes -= snap_bytes(&old);
                 self.dropped += 1;
             }
@@ -67,11 +81,23 @@ impl CapQueue {
         true
     }
 
+    /// 줄의 맨 뒤와 같은 내용인가 — 그렇다면 넣어도 합쳐질 뿐이다.
+    pub(crate) fn is_back_same(&self, snap: &ClipSnapshot) -> bool {
+        self.items.back().is_some_and(|last| same_reps(last, snap))
+    }
+
     /// 가장 오래된 스냅숏을 꺼낸다.
+    #[cfg(test)]
     pub(crate) fn pop(&mut self) -> Option<Box<ClipSnapshot>> {
+        self.pop_with().map(|(s, _)| s)
+    }
+
+    /// 가장 오래된 스냅숏과 그 섬네일을 꺼낸다.
+    pub(crate) fn pop_with(&mut self) -> Option<(Box<ClipSnapshot>, PreThumb)> {
         let s = self.items.pop_front()?;
+        let pre = self.pres.pop_front().flatten();
         self.bytes -= snap_bytes(&s);
-        Some(s)
+        Some((s, pre))
     }
 
     /// 지난 조회 뒤로 (버린 개수, 합친 개수) — 읽으면 0으로 돌아간다.
@@ -83,26 +109,52 @@ impl CapQueue {
     }
 }
 
+/// 셸이 꺼내 가는 줄 — 준비 스레드가 섬네일을 붙여 넣는다.
 static QUEUE: Mutex<Option<CapQueue>> = Mutex::new(None);
+/// ★ 감시 스레드가 넣는 줄(12-26) — 준비 스레드(`tray_cmd`의 `nclip-prep`)가 꺼내 섬네일을 만든 뒤 [`QUEUE`]로
+/// 옮긴다. 감시 스레드는 넣기만 하고 바로 돌아간다 — 섬네일 디코드를 기다리면 그 사이의 복사를 놓친다
+/// (macOS는 번호를 폴링한다 · 재현: 그림 → 0.7초 → 글 → 0.7초 → 글에서 가운데 글이 빠졌다). 상한은 같다.
+static INBOX: Mutex<Option<CapQueue>> = Mutex::new(None);
 
-fn with<T>(f: impl FnOnce(&mut CapQueue) -> T) -> Option<T> {
-    let mut g = QUEUE.lock().ok()?;
+fn with_q<T>(q: &Mutex<Option<CapQueue>>, f: impl FnOnce(&mut CapQueue) -> T) -> Option<T> {
+    let mut g = q.lock().ok()?;
     Some(f(g.get_or_insert_with(CapQueue::default)))
 }
 
-/// 감시 스레드: 스냅숏을 줄에 넣는다. 반환 = 셸을 깨워야 하는가.
-pub(crate) fn push(snap: ClipSnapshot) -> bool {
-    with(|q| q.push(snap)).unwrap_or(false)
+fn with<T>(f: impl FnOnce(&mut CapQueue) -> T) -> Option<T> {
+    with_q(&QUEUE, f)
+}
+
+/// 감시 스레드: 스냅숏을 받는 줄에 넣는다. 반환 = 준비 스레드를 깨워야 하는가.
+pub(crate) fn inbox_push(snap: ClipSnapshot) -> bool {
+    with_q(&INBOX, |q| q.push_with(snap, None)).unwrap_or(false)
+}
+
+/// 준비 스레드: 받는 줄에서 하나 꺼낸다.
+pub(crate) fn inbox_pop() -> Option<Box<ClipSnapshot>> {
+    with_q(&INBOX, CapQueue::pop_with).flatten().map(|(s, _)| s)
+}
+
+/// 준비 스레드: 스냅숏(과 미리 만든 섬네일)을 줄에 넣는다. 반환 = 셸을 깨워야 하는가.
+pub(crate) fn push(snap: ClipSnapshot, pre: PreThumb) -> bool {
+    with(|q| q.push_with(snap, pre)).unwrap_or(false)
+}
+
+/// 준비 스레드: 줄의 맨 뒤와 같은 내용인가(그렇다면 섬네일을 만들 필요가 없다).
+pub(crate) fn is_back_same(snap: &ClipSnapshot) -> bool {
+    with(|q| q.is_back_same(snap)).unwrap_or(false)
 }
 
 /// 셸: 줄에서 하나 꺼낸다.
-pub(crate) fn pop() -> Option<Box<ClipSnapshot>> {
-    with(CapQueue::pop).flatten()
+pub(crate) fn pop() -> Option<(Box<ClipSnapshot>, PreThumb)> {
+    with(CapQueue::pop_with).flatten()
 }
 
 /// 셸: (버린 개수, 합친 개수) — 로그용.
 pub(crate) fn take_counts() -> (u64, u64) {
-    with(CapQueue::take_counts).unwrap_or((0, 0))
+    let (d1, m1) = with(CapQueue::take_counts).unwrap_or((0, 0));
+    let (d2, m2) = with_q(&INBOX, CapQueue::take_counts).unwrap_or((0, 0));
+    (d1 + d2, m1 + m2)
 }
 
 #[cfg(test)]
